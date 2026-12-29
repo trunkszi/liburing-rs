@@ -1,0 +1,29 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Microarchitecture gates for the liburing hot path."
+publish = false
+
+[features]
+default = ["gates"]
+# Codegen audits build only the probe library, without the command-line stack.
+gates = ["dep:clap", "dep:mimalloc", "dep:uarch-audit"]
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+required-features = ["gates"]
+
+[dependencies]
+clap = { workspace = true, optional = true }
+liburing = { workspace = true }
+mimalloc = { workspace = true, optional = true }
+uarch = { workspace = true }
+uarch-audit = { workspace = true, optional = true }
+
+[lints]
+workspace = true

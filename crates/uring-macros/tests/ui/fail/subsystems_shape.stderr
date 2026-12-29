@@ -1,0 +1,23 @@
+error: define_subsystems! rejects an empty enum
+ --> tests/ui/fail/subsystems_shape.rs:3:27
+  |
+3 | define_subsystems! { enum Empty {} }
+  |                           ^^^^^
+
+error: expected `enum`
+ --> tests/ui/fail/subsystems_shape.rs:4:22
+  |
+4 | define_subsystems! { struct NotEnum; }
+  |                      ^^^^^^
+
+error: define_subsystems! does not support generic enums
+ --> tests/ui/fail/subsystems_shape.rs:5:34
+  |
+5 | define_subsystems! { enum Generic<T> { Dns = 1 } }
+  |                                  ^^^
+
+error: subsystem variants must be unit variants
+ --> tests/ui/fail/subsystems_shape.rs:6:37
+  |
+6 | define_subsystems! { enum Payload { Dns(u8) = 1 } }
+  |                                     ^^^^^^^^^^^

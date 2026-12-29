@@ -12,9 +12,15 @@ description = "Compile-time 56-bit operation payload and subsystem id macros."
 proc-macro = true
 
 [dependencies]
+proc-macro-crate = { workspace = true }
 proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }
+
+[dev-dependencies]
+# The alias makes every UI case expand through a renamed runtime dependency.
+uring-runtime = { package = "liburing", path = "../liburing", default-features = false }
+trybuild = { workspace = true }
 
 [lints]
 workspace = true

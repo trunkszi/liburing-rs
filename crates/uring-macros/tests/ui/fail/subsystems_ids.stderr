@@ -1,0 +1,29 @@
+error: subsystem id 0 is reserved for the proactor-internal control operations
+ --> tests/ui/fail/subsystems_ids.rs:3:49
+  |
+3 | define_subsystems! { enum Reserved { Internal = 0 } }
+  |                                                 ^
+
+error: duplicate subsystem id 1, already used by `Dns`
+ --> tests/ui/fail/subsystems_ids.rs:4:49
+  |
+4 | define_subsystems! { enum Duplicated { Dns = 1, Http = 1 } }
+  |                                                 ^^^^^^^^
+
+error: subsystem id 256 is outside 1..=255
+ --> tests/ui/fail/subsystems_ids.rs:5:44
+  |
+5 | define_subsystems! { enum Overflow { Dns = 256 } }
+  |                                            ^^^
+
+error: every subsystem variant needs an explicit integer-literal discriminant
+ --> tests/ui/fail/subsystems_ids.rs:6:47
+  |
+6 | define_subsystems! { enum Implicit { Dns = 1, Http } }
+  |                                               ^^^^
+
+error: subsystem discriminants must be integer literals; implicit discriminants and arithmetic are not allowed
+ --> tests/ui/fail/subsystems_ids.rs:7:44
+  |
+7 | define_subsystems! { enum Computed { Dns = 1 + 1 } }
+  |                                            ^^^^^

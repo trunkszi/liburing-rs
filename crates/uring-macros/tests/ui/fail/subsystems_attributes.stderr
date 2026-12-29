@@ -1,0 +1,35 @@
+error: `#[cfg]` is not supported by define_subsystems!; conditionally declare the entire macro invocation instead
+ --> tests/ui/fail/subsystems_attributes.rs:4:5
+  |
+4 |     #[cfg(any())]
+  |     ^^^^^^^^^^^^^
+
+error: `#[cfg]` is not supported by define_subsystems!; conditionally declare the entire macro invocation instead
+  --> tests/ui/fail/subsystems_attributes.rs:10:9
+   |
+10 |         #[cfg(any())]
+   |         ^^^^^^^^^^^^^
+
+error: `#[cfg_attr]` is not supported by define_subsystems!; conditionally declare the entire macro invocation instead
+  --> tests/ui/fail/subsystems_attributes.rs:16:5
+   |
+16 |     #[cfg_attr(any(), repr(u16))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[cfg_attr]` is not supported by define_subsystems!; conditionally declare the entire macro invocation instead
+  --> tests/ui/fail/subsystems_attributes.rs:22:9
+   |
+22 |         #[cfg_attr(any(), doc = "network")]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[derive]` is supplied by the macro and must not be written in the input
+  --> tests/ui/fail/subsystems_attributes.rs:28:5
+   |
+28 |     #[derive(Clone)]
+   |     ^^^^^^^^^^^^^^^^
+
+error: `#[repr]` is supplied by the macro and must not be written in the input
+  --> tests/ui/fail/subsystems_attributes.rs:29:5
+   |
+29 |     #[repr(u16)]
+   |     ^^^^^^^^^^^^

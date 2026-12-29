@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/liburing", "crates/uring-macros"]
+members = ["crates/liburing", "crates/uring-macros", "xtask"]
 default-members = ["crates/liburing"]
 resolver = "3"
 
@@ -11,13 +11,19 @@ license = "MIT"
 repository = "https://github.com/trunkszi/liburing-rs"
 
 [workspace.dependencies]
-uring-macros = { version = "0.0.2", path = "crates/uring-macros" }
-uarch = { git = "https://github.com/trunkszi/uarch-rs.git", branch = "main", default-features = false, features = ["std"] }
-libc = { version = "0.2" }
-thiserror = { version = "2" }
-syn = { version = "2", features = ["full", "extra-traits"] }
-quote = { version = "1" }
-proc-macro2 = { version = "1" }
+liburing = { version = "0.0.2", path = "crates/liburing", default-features = false }
+uring-macros = { version = "0.0.2", path = "crates/uring-macros", default-features = false }
+uarch = { git = "https://github.com/trunkszi/uarch-rs.git", branch = "main", default-features = false }
+uarch-audit = { git = "https://github.com/trunkszi/uarch-rs.git", branch = "main", default-features = false }
+libc = { version = "0.2", default-features = false }
+thiserror = { version = "2", default-features = false }
+syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "full", "parsing", "printing", "proc-macro"] }
+quote = { version = "1", default-features = false, features = ["proc-macro"] }
+proc-macro2 = { version = "1", default-features = false, features = ["proc-macro"] }
+proc-macro-crate = { version = "3", default-features = false }
+trybuild = { version = "1", default-features = false }
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+mimalloc = { version = "0.1", default-features = false }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 
 [workspace.lints.rust]
@@ -64,4 +70,5 @@ strip = "debuginfo"
 incremental = false
 
 [profile.release]
+lto = "thin"
 panic = "abort"
