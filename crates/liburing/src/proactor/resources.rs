@@ -152,7 +152,7 @@ impl Proactor {
             ));
         }
         // SAFETY: Group storage remains owned until all selecting receives retire
-        // and all borrowed leases finish, before the stable ring is destroyed.
+        // and all borrowed leases finish, before the ring descriptor is closed.
         let pool = unsafe { BufferRing::new(self.ring_mut(), entries, length, group) }?;
         self.resources
             .as_mut()
@@ -178,7 +178,7 @@ impl Proactor {
                 "fixed files are already configured",
             ));
         }
-        // SAFETY: The table remains owned by the stable ring and is unregistered
+        // SAFETY: The table remains owned by the ring and is unregistered
         // only after all tracked operations using its slots retire.
         let files = unsafe { FixedFileTable::new(self.ring_mut(), capacity) }?;
         self.resources

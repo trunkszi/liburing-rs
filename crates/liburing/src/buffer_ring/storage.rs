@@ -136,6 +136,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn payload_storage_owns_whole_pages() -> Result<()> {
+        let page = crate::backend::mapping::page_size()?;
+        for size in [17, page + 1] {
+            let bytes = BufferBytes::new(1, size)?;
+            assert_eq!(bytes.pointer.as_ptr().addr() % page, 0);
+            assert_eq!(bytes.layout.size(), size.next_multiple_of(page));
+            assert!(bytes.layout.align() >= page);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn empty_segment_keeps_cursor() -> Result<()> {
         let progress = super::super::Progress {
             cursor: 4.into(),

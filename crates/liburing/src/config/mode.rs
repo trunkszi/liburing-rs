@@ -3,6 +3,8 @@
 use core::num::NonZeroU32;
 use std::time::Duration;
 
+use uarch::prelude::hot_inline;
+
 /// Kernel wait tuning for the lowest CPU usage in `ProactorMode::EventDriven`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventDrivenConfig {
@@ -257,7 +259,7 @@ impl OpcodeSet {
         Self(bits)
     }
 
-    #[inline(always)]
+    #[hot_inline]
     pub(crate) const fn for_mode(mode: ProactorMode) -> Self {
         if mode.uses_iopoll() {
             Self::IOPOLL
@@ -266,7 +268,7 @@ impl OpcodeSet {
         }
     }
 
-    #[inline(always)]
+    #[hot_inline]
     pub(crate) const fn contains(self, op: u8) -> bool {
         (self.0[(op >> 6) as usize] & (1u64 << (op & 63))) != 0
     }

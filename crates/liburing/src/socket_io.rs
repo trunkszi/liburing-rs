@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use uarch::prelude::{cold_sink, hot_inline};
+use uarch::prelude::{cold_path, cold_sink, hot_inline};
 
 use crate::{
     BufferGroupId, Completion, OperationId, Proactor, Result, SubmissionContext, SubsystemId,
@@ -115,6 +115,35 @@ struct SocketOperation {
     kind: SocketOperationKind,
 }
 
+struct SocketOperations {
+    slots: Box<[Option<SocketOperation>]>,
+    // Dispatch cannot nest. Only the current terminal CQE can overlap a
+    // follow-up submission reusing its slot before the socket handoff.
+    retiring: Option<SocketOperation>,
+}
+
+impl SocketOperations {
+    #[hot_inline]
+    fn entry(&mut self, key: OperationKey) -> Option<&mut Option<SocketOperation>> {
+        let slot = self.slots.get_mut(key.slot())?;
+        if slot.as_ref().is_some_and(|op| op.key == key) {
+            return Some(slot);
+        }
+        cold_path();
+        self.retiring
+            .as_ref()
+            .is_some_and(|op| op.key == key)
+            .then_some(&mut self.retiring)
+    }
+
+    #[hot_inline]
+    fn get_mut(&mut self, key: OperationKey) -> Result<&mut SocketOperation> {
+        self.entry(key)
+            .and_then(Option::as_mut)
+            .ok_or(UringError::InvalidPayload(key.payload().0))
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SocketSlotPhase {
@@ -144,7 +173,7 @@ pub struct CompletionSocketIo {
     config: SocketIoConfig,
     sockets: Box<[SocketSlot]>,
     free: Vec<usize>,
-    operations: Box<[Option<SocketOperation>]>,
+    operations: SocketOperations,
     active_operations: usize,
 }
 
@@ -180,7 +209,10 @@ impl CompletionSocketIo {
         if config.operations == 0 || config.operations > SLOT_MASK as usize {
             return Err(socket_error("invalid socket operation capacity"));
         }
-        let operations = (0..proactor.operation_capacity()).map(|_| None).collect();
+        let operations = SocketOperations {
+            slots: (0..proactor.operation_capacity()).map(|_| None).collect(),
+            retiring: None,
+        };
         proactor.configure_socket_buffers(
             config.send_buffers,
             config.receive_group,
@@ -394,11 +426,7 @@ impl CompletionSocketIo {
         }
         let mut cursor = record.head_op;
         while let Some(key) = cursor {
-            cursor = self.operations[key.slot()]
-                .as_ref()
-                .filter(|op| op.key == key)
-                .ok_or(UringError::InvalidPayload(key.payload().0))?
-                .next_op;
+            cursor = self.operations.get_mut(key)?.next_op;
             // A partial batch must stay closed to new work. Already harvested
             // targets and outstanding notifications consume no cancel credit.
             if cancel(key)? {
@@ -474,27 +502,15 @@ impl CompletionSocketIo {
         context: &SubmissionContext<'_>,
         record: &SocketRecord,
     ) -> Result<Rc<OwnedFd>> {
-        // A terminal CQE can free its slab slot before the dispatcher forwards
-        // it here. Do not overwrite that generation's undelivered metadata.
-        if self.active_operations >= self.config.operations
-            || self
-                .operations
-                .get(context.operations.next_slot())
-                .is_some_and(Option::is_some)
+        if self.active_operations >= self.config.operations {
+            return Err(UringError::SqRingFull);
+        }
+        if let Some(Some(op)) = self.operations.slots.get(context.operations.next_slot())
+            && (self.operations.retiring.is_some() || context.current_key != Some(op.key))
         {
             return Err(UringError::SqRingFull);
         }
         Ok(Rc::clone(&record.fd))
-    }
-    #[hot_inline]
-    fn operation_mut(
-        operations: &mut [Option<SocketOperation>],
-        key: OperationKey,
-    ) -> Result<&mut SocketOperation> {
-        operations[key.slot()]
-            .as_mut()
-            .filter(|op| op.key == key)
-            .ok_or(UringError::InvalidPayload(key.payload().0))
     }
     #[hot_inline]
     fn link_op(
@@ -505,16 +521,19 @@ impl CompletionSocketIo {
     ) -> Result<OperationId> {
         let record = Self::record_mut(&mut self.sockets, socket)?;
         if let Some(head) = record.head_op {
-            Self::operation_mut(&mut self.operations, head)?.prev_op = Some(key);
+            self.operations.get_mut(head)?.prev_op = Some(key);
         }
         let id = OperationId::pack(self.config.subsystem, key.payload());
-        self.operations[key.slot()] = Some(SocketOperation {
+        if let Some(previous) = self.operations.slots[key.slot()].replace(SocketOperation {
             key,
             socket,
             kind,
             prev_op: None,
             next_op: record.head_op,
-        });
+        }) {
+            cold_path();
+            self.operations.retiring = Some(previous);
+        }
         self.active_operations += 1;
         if matches!(kind, SocketOperationKind::Receive) {
             record.receive = Some(id);
@@ -526,12 +545,12 @@ impl CompletionSocketIo {
     #[hot_inline]
     fn unlink_op(&mut self, operation: SocketOperation) -> Result<()> {
         if let Some(prev) = operation.prev_op {
-            Self::operation_mut(&mut self.operations, prev)?.next_op = operation.next_op;
+            self.operations.get_mut(prev)?.next_op = operation.next_op;
         } else {
             Self::record_mut(&mut self.sockets, operation.socket)?.head_op = operation.next_op;
         }
         if let Some(next) = operation.next_op {
-            Self::operation_mut(&mut self.operations, next)?.prev_op = operation.prev_op;
+            self.operations.get_mut(next)?.prev_op = operation.prev_op;
         }
         Ok(())
     }
