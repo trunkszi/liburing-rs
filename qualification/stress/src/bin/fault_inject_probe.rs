@@ -46,10 +46,10 @@ fn main() -> ExitCode {
         }
     };
 
-    // Descriptors, ring mappings, locked and pinned KiB always require zero growth.
+    // Descriptors, mappings, mapped KiB, locked, and pinned KiB require zero growth.
     let allowance = GrowthAllowance {
-        mappings: 64,
-        mapped_kib: 16_384,
+        mappings: 0,
+        mapped_kib: 0,
         resident_kib: 16_384,
     };
     let leaks = after.leaks_since(&before, &allowance);

@@ -3,6 +3,7 @@
 pub mod enobufs;
 pub mod fault;
 pub mod matrix;
+pub mod protocol;
 
 use std::io;
 
@@ -54,8 +55,8 @@ pub fn pin_owner_and_sq_cpu() -> StressResult<(usize, usize)> {
 pub fn check_no_leaks(before: &ResourceSnapshot, context: &str) -> StressResult<()> {
     let after = ResourceSnapshot::capture().map_err(|e| err_ctx("capture after snapshot", e))?;
     let allowance = GrowthAllowance {
-        mappings: 64,
-        mapped_kib: 16_384,
+        mappings: 0,
+        mapped_kib: 0,
         resident_kib: 16_384,
     };
     let leaks = after.leaks_since(before, &allowance);

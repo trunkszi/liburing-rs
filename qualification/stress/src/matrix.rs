@@ -1,11 +1,9 @@
-//! Tiny-ring 4-mode stress matrix and protocol edge-case regressions.
+//! Tiny-ring 4-mode stress matrix, wide/narrow rewind rings, and wait-above-SQ-cap checks.
 
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    net::{TcpListener, TcpStream},
     num::NonZeroU32,
-    os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
     time::{Duration, Instant},
 };
@@ -27,16 +25,13 @@ use liburing::{
             sqe::{IORING_OP_NOP128, RawSqe, RawSqe128},
         },
     },
-    operation_slab::OperationState,
-    ops::{net, poll_time},
-    socket_io::{CompletionSocketIo, ReceiveMode, SocketEvent, SocketIoConfig},
 };
 use serde_json::{Map, Value, json};
 
-use crate::{StressResult, enobufs, err_ctx, pin_owner_and_sq_cpu};
+use crate::{StressResult, enobufs, err_ctx, pin_owner_and_sq_cpu, protocol};
 
 const SUB_MAIN: SubsystemId = SubsystemId::new_unchecked(1);
-const IORING_ASYNC_CANCEL_USERDATA: u32 = 1 << 4;
+const IORING_NOP_CQE32: u32 = 1 << 5;
 
 fn op_id(seq: u64) -> OperationId {
     OperationId::pack(SUB_MAIN, OperationPayload::new_unchecked(seq))
@@ -83,7 +78,6 @@ fn run_mode_nops(mode: ProactorMode, entries: u32, operations: usize) -> StressR
             next_sub += 1;
         }
         if mode.allows_blocking_wait() {
-            // wait_completions with staged > sq_cap must publish staged work and make progress.
             proactor
                 .wait_completions(
                     1,
@@ -120,6 +114,56 @@ fn run_mode_nops(mode: ProactorMode, entries: u32, operations: usize) -> StressR
         .shutdown()
         .map_err(|e| err_ctx(&format!("shutdown {}", mode.name()), e))?;
     Ok(completed)
+}
+
+/// Verifies a single `wait_completions(min_complete > sq_cap)` publishes multiple SQ rounds
+/// rather than blocking forever after publishing only one SQ batch.
+fn run_wait_above_sq_cap(entries: u32) -> StressResult<usize> {
+    let target = entries * 2;
+    let mut proactor = Proactor::new(ProactorConfig {
+        mode: ProactorMode::event_driven(),
+        entries,
+        cq_entries: Some(target * 2),
+        staged_capacity: (target * 2) as usize,
+        operation_capacity: (target * 2) as usize,
+        max_cqe_batch: (target * 2) as usize,
+        ..ProactorConfig::default()
+    })
+    .map_err(|e| err_ctx("wait_above_sq_cap proactor", e))?;
+
+    for seq in 1..=u64::from(target) {
+        proactor
+            .alloc_sqe(op_id(seq))
+            .map_err(|e| err_ctx("wait_above_sq_cap alloc_sqe", e))?;
+    }
+
+    let mut reaped = 0usize;
+    let harvested = proactor
+        .wait_completions(
+            target,
+            Some(Duration::from_millis(500)),
+            &mut |cqe: Completion, _: &mut SubmissionContext<'_>| {
+                if cqe.result != 0 {
+                    return Err(UringError::InvalidConfig("wait_above_sq_cap NOP failed"));
+                }
+                reaped += 1;
+                Ok(())
+            },
+        )
+        .map_err(|e| err_ctx("wait_above_sq_cap wait_completions", e))?;
+
+    if harvested != target as usize || reaped != target as usize || !proactor.is_idle() {
+        let _ignored = proactor.shutdown();
+        return Err(format!(
+            "wait_above_sq_cap(entries={entries}) expected {target} completions in one wait, got \
+             harvested={harvested} reaped={reaped} idle={}",
+            proactor.is_idle()
+        ));
+    }
+    proactor
+        .shutdown()
+        .map_err(|e| err_ctx("wait_above_sq_cap shutdown", e))?;
+    Ok(reaped)
 }
 
 fn probe_iopoll_direct(direct_dir: &Path, entries: u32) -> StressResult<(&'static str, usize)> {
@@ -191,9 +235,8 @@ fn probe_iopoll_direct(direct_dir: &Path, entries: u32) -> StressResult<(&'stati
 
         match read_res {
             Some(4096) => Ok(("supported", 1)),
-            Some(err) if err == -libc::EOPNOTSUPP || err == -libc::EINVAL => {
-                Ok(("unsupported_eopnotsupp", 0))
-            }
+            Some(err) if err == -libc::EOPNOTSUPP => Ok(("unsupported_eopnotsupp", 0)),
+            Some(err) if err == -libc::EINVAL => Ok(("unsupported_einval", 0)),
             Some(other) => Err(format!("unexpected IoPoll direct read CQE result {other}")),
             None => Err("missing IoPoll direct read CQE".to_owned()),
         }
@@ -203,38 +246,120 @@ fn probe_iopoll_direct(direct_dir: &Path, entries: u32) -> StressResult<(&'stati
     outcome
 }
 
-/// Exercises RewindSq mixed wide/narrow SQEs, tiny-ring short submit, and mixed wraparound padding.
-fn run_rewind_mixed(entries: u32, rounds: usize) -> StressResult<(usize, bool)> {
-    let mut ring = match NativeRing::<SqeMixed, Cqe16>::with_params(
+/// Exercises mixed wide/narrow rewind SQEs, tiny-ring setup rejection (`entries < 2`),
+/// insufficient-space `reserve_wide` rejection, and monotonic `SqeMixed`/`CqeMixed` wraparound
+/// padding with `IORING_OP_NOP128`.
+fn run_rewind_mixed(entries: u32, rounds: usize) -> StressResult<usize> {
+    // Reject mixed rewind ring with fewer than 2 physical units (wide entry cannot fit).
+    if NativeRing::<SqeMixed, Cqe16>::with_params(
+        1,
+        IoUringParams {
+            flags: IORING_SETUP_SQ_REWIND | IORING_SETUP_NO_SQARRAY,
+            ..Default::default()
+        },
+    )
+    .is_ok()
+    {
+        return Err("SqeMixed rewind ring with entries=1 must be rejected".to_owned());
+    }
+    // Reject monotonic mixed ring with entries <= 2 (pad + wide reservation cannot fit).
+    if NativeRing::<SqeMixed, CqeMixed>::with_params(2, Default::default()).is_ok() {
+        return Err("monotonic SqeMixed ring with entries=2 must be rejected".to_owned());
+    }
+
+    let mut ring = NativeRing::<SqeMixed, Cqe16>::with_params(
         entries,
         IoUringParams {
             flags: IORING_SETUP_SQ_REWIND | IORING_SETUP_NO_SQARRAY,
             ..Default::default()
         },
-    ) {
-        Ok(r) => r,
-        Err(UringError::RingInit(libc::EINVAL | libc::EOPNOTSUPP)) => {
-            return Ok((0, false));
-        }
-        Err(err) => return Err(err_ctx("NativeRing SqeMixed Rewind setup", err)),
-    };
+    )
+    .map_err(|e| err_ctx("NativeRing SqeMixed Rewind setup", e))?;
 
     let mut completed = 0usize;
-    let wide = |uid: u64| RawSqe128 {
+    let wide = |uid: u64, op_flags: u32| RawSqe128 {
         base: RawSqe {
             opcode: IORING_OP_NOP128,
+            operation_flags: op_flags,
             user_data: uid,
             ..Default::default()
         },
         ..Default::default()
     };
 
+    // Capacity boundary: fill entries-1 narrow NOPs (1 unit free) and verify `reserve_wide`
+    // rejects with SqRingFull without underflow or partial reservation; repeat at 0 units free.
+    {
+        let mut sq = ring.rewind().map_err(|e| err_ctx("ring.rewind cap", e))?;
+        for idx in 0..(entries - 1) {
+            // SAFETY: Operand-free narrow NOP in exclusive rewind prefix.
+            unsafe {
+                sq.push(&RawSqe {
+                    user_data: 5000 + u64::from(idx),
+                    ..Default::default()
+                })
+                .map_err(|e| err_ctx("rewind cap push", e))?;
+            }
+        }
+        // SAFETY: Operand-free wide NOP128 testing insufficient-space rejection (1 unit left).
+        let one_left = unsafe { sq.reserve_wide(&wide(5999, 0)) };
+        if !matches!(one_left, Err(UringError::SqRingFull)) || sq.pending() != entries - 1 {
+            return Err(format!(
+                "rewind reserve_wide with 1 unit free expected SqRingFull & pending={}, got \
+                 {one_left:?} pending={}",
+                entries - 1,
+                sq.pending()
+            ));
+        }
+        // SAFETY: Fill final unit so 0 units remain.
+        unsafe {
+            sq.push(&RawSqe {
+                user_data: 5000 + u64::from(entries - 1),
+                ..Default::default()
+            })
+            .map_err(|e| err_ctx("rewind cap final push", e))?;
+        }
+        // SAFETY: Operand-free wide NOP128 testing full-prefix rejection (0 units left).
+        let zero_left = unsafe { sq.reserve_wide(&wide(5998, 0)) };
+        if !matches!(zero_left, Err(UringError::SqRingFull)) || sq.pending() != entries {
+            return Err(format!(
+                "rewind reserve_wide with 0 units free expected SqRingFull & pending={entries}, \
+                 got {zero_left:?} pending={}",
+                sq.pending()
+            ));
+        }
+        let accepted = sq.submit().map_err(|e| err_ctx("rewind cap submit", e))?;
+        if accepted != entries || sq.pending() != 0 {
+            return Err(format!(
+                "rewind cap submit expected accepted={entries} pending=0, got accepted={accepted} \
+                 pending={}",
+                sq.pending()
+            ));
+        }
+    }
+    {
+        let mut cq = ring.completion();
+        cq.refresh_tail();
+        for idx in 0..entries {
+            let cqe = cq
+                .pop()
+                .ok_or_else(|| "missing rewind cap CQE".to_owned())?;
+            if cqe.user_data != 5000 + u64::from(idx) || cqe.res != 0 {
+                return Err(format!(
+                    "rewind cap CQE mismatch: uid={} res={}",
+                    cqe.user_data, cqe.res
+                ));
+            }
+            completed += 1;
+        }
+        cq.commit_head();
+    }
+
+    // Short-submit suffix compaction with invalid narrow opcode + wide NOP128 + narrow NOP.
     for round in 0..rounds {
         let base_uid = (round as u64) * 8 + 1;
         {
             let mut sq = ring.rewind().map_err(|e| err_ctx("ring.rewind", e))?;
-            // Invalid opcode at slot 0 forces a kernel short submit (accepted=1), compacting
-            // the trailing 128-byte wide NOP and final narrow NOP to offset 0.
             // SAFETY: Invalid opcode and NOP/NOP128 carry no external memory or fd operands.
             unsafe {
                 sq.push(&RawSqe {
@@ -243,7 +368,7 @@ fn run_rewind_mixed(entries: u32, rounds: usize) -> StressResult<(usize, bool)> 
                     ..Default::default()
                 })
                 .map_err(|e| err_ctx("rewind push invalid", e))?;
-                sq.reserve_wide(&wide(base_uid + 1))
+                sq.reserve_wide(&wide(base_uid + 1, 0))
                     .map_err(|e| err_ctx("rewind reserve_wide", e))?;
                 sq.push(&RawSqe {
                     user_data: base_uid + 2,
@@ -288,305 +413,130 @@ fn run_rewind_mixed(entries: u32, rounds: usize) -> StressResult<(usize, bool)> 
         completed += 3;
     }
 
-    // Also verify monotonic SqeMixed + CqeMixed wraparound boundary with NOP128 + CQE32.
-    if let Ok(mut mixed) =
-        NativeRing::<SqeMixed, CqeMixed>::with_params(entries, Default::default())
-    {
-        for step in 0..(entries as u64 * 2) {
-            // SAFETY: Operand-free narrow NOP and wide NOP128.
-            unsafe {
-                let mut sq = mixed.submission().map_err(|e| err_ctx("mixed sub", e))?;
-                sq.push(&RawSqe {
-                    user_data: step * 2 + 1,
-                    operation_flags: 1 << 5,
-                    off: 0x1111,
-                    addr: 0x2222,
-                    ..Default::default()
-                })
-                .map_err(|e| err_ctx("mixed push", e))?;
-                let (pub_n, _) = sq.publish_and_need_wakeup();
-                mixed
-                    .enter(pub_n, 1, IORING_ENTER_GETEVENTS)
-                    .map_err(|e| err_ctx("mixed enter", e))?;
+    // Monotonic SqeMixed + CqeMixed: trigger actual wraparound pad (IOSQE_CQE_SKIP_SUCCESS at
+    // slot `entries - 1`) + wide NOP128 (CQE32) at slots 0..2 + insufficient-space check.
+    let mut mixed = NativeRing::<SqeMixed, CqeMixed>::with_params(entries, Default::default())
+        .map_err(|e| err_ctx("NativeRing SqeMixed/CqeMixed setup", e))?;
+    for wrap_round in 0..2u64 {
+        let base = 9000 + wrap_round * 16;
+        let prefill = entries - 1;
+        // Advance local_tail to slot `entries - 1` (last physical slot before wrap).
+        {
+            let mut sq = mixed.submission().map_err(|e| err_ctx("mixed sub 1", e))?;
+            for idx in 0..prefill {
+                // SAFETY: Operand-free narrow NOP.
+                unsafe {
+                    sq.push(&RawSqe {
+                        user_data: base + u64::from(idx),
+                        ..Default::default()
+                    })
+                    .map_err(|e| err_ctx("mixed prefill push", e))?;
+                }
             }
+            // Only 1 physical unit remains while wraparound wide needs pad(1) + wide(2) = 3.
+            // SAFETY: Operand-free wide NOP128 testing insufficient-space rejection at wrap slot.
+            let wrap_full = unsafe { sq.reserve_wide(&wide(base + 99, IORING_NOP_CQE32)) };
+            if !matches!(wrap_full, Err(UringError::SqRingFull)) {
+                return Err(format!(
+                    "mixed reserve_wide at full wrap boundary expected SqRingFull, got \
+                     {wrap_full:?}"
+                ));
+            }
+            let (pub_n, _) = sq.publish_and_need_wakeup();
+            mixed
+                .enter(pub_n, prefill, IORING_ENTER_GETEVENTS)
+                .map_err(|e| err_ctx("mixed enter prefill", e))?;
+        }
+        {
             let mut cq = mixed.completion();
             cq.refresh_tail();
-            let cqe = cq.pop().ok_or_else(|| "missing mixed CQE".to_owned())?;
-            if cqe.base.user_data != step * 2 + 1 || cqe.base.flags & IORING_CQE_F_32 == 0 {
-                return Err("mixed CQE32 mismatch".to_owned());
+            for idx in 0..prefill {
+                let cqe = cq
+                    .pop()
+                    .ok_or_else(|| "missing mixed prefill CQE".to_owned())?;
+                if cqe.base.user_data != base + u64::from(idx) || cqe.base.res != 0 {
+                    return Err("mixed prefill CQE mismatch".to_owned());
+                }
+                completed += 1;
+            }
+            cq.commit_head();
+        }
+
+        // Now local_tail is at slot `entries - 1` and the ring is empty: reserve_wide MUST emit
+        // a 1-unit wrap pad at slot `entries - 1` plus the 2-unit NOP128 at slots 0..2 (pub=3).
+        let wide_uid = base + 10;
+        {
+            let mut sq = mixed.submission().map_err(|e| err_ctx("mixed sub 2", e))?;
+            // SAFETY: Operand-free wide NOP128 with CQE32 flag at wrap boundary.
+            unsafe {
+                sq.reserve_wide(&wide(wide_uid, IORING_NOP_CQE32))
+                    .map_err(|e| err_ctx("mixed wrap reserve_wide", e))?;
+            }
+            let (pub_n, _) = sq.publish_and_need_wakeup();
+            if pub_n != 3 {
+                return Err(format!(
+                    "mixed wraparound wide NOP128 expected 3 published units (1 pad + 2 wide), \
+                     got {pub_n}"
+                ));
+            }
+            mixed
+                .enter(pub_n, 1, IORING_ENTER_GETEVENTS)
+                .map_err(|e| err_ctx("mixed enter wide", e))?;
+        }
+        {
+            let mut cq = mixed.completion();
+            cq.refresh_tail();
+            let cqe = cq
+                .pop()
+                .ok_or_else(|| "missing mixed wide CQE32".to_owned())?;
+            if cqe.base.user_data != wide_uid
+                || cqe.base.res != 0
+                || cqe.base.flags & IORING_CQE_F_32 == 0
+            {
+                return Err(format!(
+                    "mixed wraparound NOP128 CQE32 mismatch: uid={} res={} flags={:#x}",
+                    cqe.base.user_data, cqe.base.res, cqe.base.flags
+                ));
             }
             cq.commit_head();
             completed += 1;
         }
-    }
-
-    Ok((completed, true))
-}
-
-/// Cross-mode `ASYNC_CANCEL_FD | USERDATA` must cancel only the targeted operation on an fd.
-fn run_cancel_fd_userdata(mode: ProactorMode, entries: u32) -> StressResult<usize> {
-    let mut proactor = Proactor::new(ProactorConfig {
-        mode,
-        entries,
-        cq_entries: Some(entries * 2),
-        staged_capacity: 32,
-        operation_capacity: 32,
-        ..ProactorConfig::default()
-    })
-    .map_err(|e| err_ctx("cancel_fd_userdata proactor", e))?;
-
-    let (reader, mut writer) =
-        UnixStream::pair().map_err(|e| err_ctx("cancel_fd_userdata unix pair", e))?;
-    let mut buf_a = Box::new([0u8; 32]);
-    let mut buf_b = Box::new([0u8; 32]);
-    let id_a = op_id(101);
-    let id_b = op_id(102);
-    let cancel_id = op_id(103);
-
-    let ptr_a = buf_a.as_mut_ptr();
-    let ptr_b = buf_b.as_mut_ptr();
-    let read_fd = reader.as_raw_fd();
-
-    proactor
-        .prepare_sqe_with(id_a, |sqe| {
-            // SAFETY: `buf_a` and `reader` outlive final CQE; proactor drains before drop.
-            unsafe { net::prep_recv(sqe, read_fd, ptr_a, 32, 0) };
-        })
-        .map_err(|e| err_ctx("cancel_fd_userdata prep recv A", e))?;
-    proactor
-        .prepare_sqe_with(id_b, |sqe| {
-            // SAFETY: `buf_b` and `reader` outlive final CQE; proactor drains before drop.
-            unsafe { net::prep_recv(sqe, read_fd, ptr_b, 32, 0) };
-        })
-        .map_err(|e| err_ctx("cancel_fd_userdata prep recv B", e))?;
-    proactor
-        .submit()
-        .map_err(|e| err_ctx("cancel_fd_userdata submit", e))?;
-
-    // Target ONLY `id_a` on `read_fd` via ASYNC_CANCEL_FD | ASYNC_CANCEL_USERDATA.
-    proactor
-        .prepare_sqe_with(cancel_id, |sqe| {
-            // SAFETY: `sqe` is initialized stack storage; Proactor translates `id_a` to its key.
-            unsafe {
-                poll_time::prep_cancel_fd(sqe, read_fd, IORING_ASYNC_CANCEL_USERDATA);
-                (*sqe).addr = id_a.raw();
+        // Align cursor back to slot 0 for next wrap round (advance by entries - 2 narrow NOPs).
+        let align_n = entries - 2;
+        if align_n > 0 {
+            let mut sq = mixed
+                .submission()
+                .map_err(|e| err_ctx("mixed sub align", e))?;
+            for idx in 0..align_n {
+                // SAFETY: Operand-free narrow NOP.
+                unsafe {
+                    sq.push(&RawSqe {
+                        user_data: base + 12 + u64::from(idx),
+                        ..Default::default()
+                    })
+                    .map_err(|e| err_ctx("mixed align push", e))?;
+                }
             }
-        })
-        .map_err(|e| err_ctx("cancel_fd_userdata prep cancel", e))?;
-    if proactor
-        .operation_state(id_a)
-        .map_err(|e| err_ctx("cancel_fd_userdata state A", e))?
-        != OperationState::Canceling
-    {
-        return Err("cancel_fd_userdata: op A did not transition to Canceling".to_owned());
-    }
-    if proactor
-        .operation_state(id_b)
-        .map_err(|e| err_ctx("cancel_fd_userdata state B", e))?
-        != OperationState::InFlight
-    {
-        return Err("cancel_fd_userdata: sibling op B must remain InFlight".to_owned());
-    }
-    proactor
-        .submit()
-        .map_err(|e| err_ctx("cancel_fd_userdata submit cancel", e))?;
-
-    let mut a_cancelled = false;
-    let mut cancel_acked = false;
-    let mut b_bytes = 0usize;
-    let mut sent = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !(a_cancelled && cancel_acked && b_bytes == 6) {
-        if Instant::now() >= deadline {
-            let _ignored = proactor.shutdown();
-            return Err(format!(
-                "cancel_fd_userdata ({}) timed out: a_cancelled={a_cancelled} \
-                 cancel_acked={cancel_acked} b_bytes={b_bytes}",
-                mode.name()
-            ));
-        }
-        let mut handle = |cqe: Completion, _: &mut SubmissionContext<'_>| {
-            if cqe.operation_id == id_a {
-                if cqe.result != -libc::ECANCELED {
-                    return Err(UringError::InvalidConfig("op A expected -ECANCELED"));
+            let (pub_n, _) = sq.publish_and_need_wakeup();
+            mixed
+                .enter(pub_n, align_n, IORING_ENTER_GETEVENTS)
+                .map_err(|e| err_ctx("mixed enter align", e))?;
+            let mut cq = mixed.completion();
+            cq.refresh_tail();
+            for _ in 0..align_n {
+                let cqe = cq
+                    .pop()
+                    .ok_or_else(|| "missing mixed align CQE".to_owned())?;
+                if cqe.base.res != 0 {
+                    return Err("mixed align NOP failed".to_owned());
                 }
-                a_cancelled = true;
-            } else if cqe.operation_id == cancel_id {
-                cancel_acked = true;
-            } else if cqe.operation_id == id_b {
-                if cqe.result <= 0 {
-                    return Err(UringError::InvalidConfig("sibling op B failed"));
-                }
-                b_bytes = cqe.result as usize;
+                completed += 1;
             }
-            Ok(())
-        };
-        if mode.allows_blocking_wait() {
-            proactor
-                .wait_completions(1, Some(Duration::from_millis(20)), &mut handle)
-                .map_err(|e| err_ctx("cancel_fd_userdata wait", e))?;
-        } else {
-            proactor
-                .tick(&mut handle)
-                .map_err(|e| err_ctx("cancel_fd_userdata tick", e))?;
-            core::hint::spin_loop();
-        }
-        if a_cancelled && cancel_acked && !sent {
-            writer
-                .write_all(b"alive!")
-                .map_err(|e| err_ctx("cancel_fd_userdata write sibling", e))?;
-            sent = true;
+            cq.commit_head();
         }
     }
-    if &buf_b[..6] != b"alive!" {
-        return Err("cancel_fd_userdata sibling payload corrupted".to_owned());
-    }
-    proactor
-        .shutdown()
-        .map_err(|e| err_ctx("cancel_fd_userdata shutdown", e))?;
-    drop(buf_a);
-    drop(buf_b);
-    drop(reader);
-    drop(writer);
-    Ok(1)
-}
 
-#[derive(Default)]
-struct CloseZcState {
-    received: Vec<u8>,
-    send_released: usize,
-    closed_count: usize,
-    cancelled_count: usize,
-}
-
-fn drive_close_zc(
-    mode: ProactorMode,
-    proactor: &mut Proactor,
-    io: &mut CompletionSocketIo,
-    state: &mut CloseZcState,
-    done: impl Fn(&CloseZcState, &CompletionSocketIo) -> bool,
-) -> StressResult<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done(state, io) {
-        if Instant::now() >= deadline {
-            return Err(format!("close_socket_zc ({}) drive timed out", mode.name()));
-        }
-        let mut dispatch = |cqe: Completion, ctx: &mut SubmissionContext<'_>| {
-            io.on_completion(cqe, ctx, |event| {
-                match event {
-                    SocketEvent::Received { data, .. } => {
-                        state.received.extend_from_slice(&data);
-                    }
-                    SocketEvent::SendReleased { .. } => state.send_released += 1,
-                    SocketEvent::Closed { .. } => state.closed_count += 1,
-                    SocketEvent::Cancelled { .. } => state.cancelled_count += 1,
-                    SocketEvent::Sent { .. } | SocketEvent::ReadClosed { .. } => {}
-                    SocketEvent::BufferUnavailable { .. } => {
-                        return Err(UringError::InvalidConfig("unexpected BufferUnavailable"));
-                    }
-                    SocketEvent::Error { errno, .. } => {
-                        return Err(UringError::syscalls("close_socket_zc socket", errno));
-                    }
-                }
-                Ok(())
-            })
-        };
-        if mode.allows_blocking_wait() {
-            proactor
-                .wait_completions(1, Some(Duration::from_millis(20)), &mut dispatch)
-                .map_err(|e| err_ctx("close_socket_zc wait", e))?;
-        } else {
-            proactor
-                .tick(&mut dispatch)
-                .map_err(|e| err_ctx("close_socket_zc tick", e))?;
-            core::hint::spin_loop();
-        }
-    }
-    Ok(())
-}
-
-/// `CloseSocket` must drain in-flight I/O before closing fd and deliver `SendReleased`.
-fn run_close_socket_and_send_zc(mode: ProactorMode, entries: u32) -> StressResult<usize> {
-    let mut proactor = Proactor::new(ProactorConfig {
-        mode,
-        entries,
-        cq_entries: Some(entries * 2),
-        staged_capacity: 32,
-        operation_capacity: 32,
-        ..ProactorConfig::default()
-    })
-    .map_err(|e| err_ctx("close_socket_zc proactor", e))?;
-    let mut io = CompletionSocketIo::new(
-        &mut proactor,
-        SocketIoConfig {
-            subsystem: SUB_MAIN,
-            sockets: 4,
-            operations: 16,
-            receive_buffers: 4,
-            send_buffers: 4,
-            buffer_len: 1024,
-            ..SocketIoConfig::default()
-        },
-    )
-    .map_err(|e| err_ctx("close_socket_zc CompletionSocketIo::new", e))?;
-
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| err_ctx("close_socket_zc tcp bind", e))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| err_ctx("close_socket_zc addr", e))?;
-    let client = TcpStream::connect(addr).map_err(|e| err_ctx("close_socket_zc connect", e))?;
-    let (server, _) = listener
-        .accept()
-        .map_err(|e| err_ctx("close_socket_zc accept", e))?;
-    let server_raw_fd = server.as_raw_fd();
-
-    let sock_tx = io
-        .insert(client.into())
-        .map_err(|e| err_ctx("close_socket_zc insert tx", e))?;
-    let sock_rx = io
-        .insert(server.into())
-        .map_err(|e| err_ctx("close_socket_zc insert rx", e))?;
-
-    io.receive(&mut proactor, sock_rx, ReceiveMode::Multishot)
-        .map_err(|e| err_ctx("close_socket_zc recv", e))?;
-    io.send(&mut proactor, sock_tx, b"zero-copy-drain-check", true)
-        .map_err(|e| err_ctx("close_socket_zc send_zc", e))?;
-
-    let mut state = CloseZcState::default();
-    drive_close_zc(mode, &mut proactor, &mut io, &mut state, |s, _| {
-        s.received == b"zero-copy-drain-check" && s.send_released == 1
-    })?;
-
-    // Now close `sock_rx` while its multishot receive is still armed: fd MUST stay open until
-    // drained.
-    io.close(&mut proactor, sock_rx)
-        .map_err(|e| err_ctx("close_socket_zc close rx", e))?;
-    // SAFETY: `F_GETFD` is a read-only fd validity probe; `sock_rx` retains ownership until final
-    // CQE.
-    if unsafe { libc::fcntl(server_raw_fd, libc::F_GETFD) } == -1 {
-        return Err(
-            "close_socket_zc: descriptor closed before in-flight multishot receive drained"
-                .to_owned(),
-        );
-    }
-
-    drive_close_zc(mode, &mut proactor, &mut io, &mut state, |s, io| {
-        s.closed_count == 1 && io.operation_count() == 0
-    })?;
-    // SAFETY: `F_GETFD` checks that the descriptor actually closed after `SocketEvent::Closed`.
-    if unsafe { libc::fcntl(server_raw_fd, libc::F_GETFD) } != -1 {
-        return Err("close_socket_zc: descriptor leaked open after SocketEvent::Closed".to_owned());
-    }
-    if state.cancelled_count == 0 {
-        return Err("close_socket_zc: expected cancelled multishot receive event".to_owned());
-    }
-    io.close(&mut proactor, sock_tx)
-        .map_err(|e| err_ctx("close_socket_zc close tx", e))?;
-    proactor
-        .shutdown()
-        .map_err(|e| err_ctx("close_socket_zc shutdown", e))?;
-    Ok(state.send_released)
+    Ok(completed)
 }
 
 /// Runs the complete `stress_mode_matrix` suite across `ring_entries`.
@@ -606,11 +556,11 @@ pub fn run_mode_matrix(
     let per_cell_ops = (operations / (ring_entries.len().max(1) * 4)).max(128);
 
     let mut total_ops = 0usize;
+    let mut wait_above_sq_cap_ops = 0usize;
     let mut rewind_ops = 0usize;
-    let mut rewind_supported = false;
     let mut cancel_fd_checks = 0usize;
     let mut close_send_zc_checks = 0usize;
-    let mut iopoll_direct_status = "not_run";
+    let mut iopoll_direct_statuses = Map::new();
     let mut iopoll_direct_ops = 0usize;
 
     for &entries in ring_entries {
@@ -626,20 +576,20 @@ pub fn run_mode_matrix(
             total_ops += run_mode_nops(mode, entries, per_cell_ops)?;
         }
 
+        wait_above_sq_cap_ops += run_wait_above_sq_cap(entries)?;
+
         let (dir_status, dir_ops) = probe_iopoll_direct(direct_dir, entries)?;
-        iopoll_direct_status = dir_status;
+        iopoll_direct_statuses.insert(entries.to_string(), json!(dir_status));
         iopoll_direct_ops += dir_ops;
 
-        let (rw_n, rw_ok) = run_rewind_mixed(entries, 16)?;
-        rewind_ops += rw_n;
-        rewind_supported |= rw_ok;
+        rewind_ops += run_rewind_mixed(entries, 16)?;
 
         for mode in [
             ProactorMode::event_driven(),
             ProactorMode::sq_poll(sq_cpu_u32),
         ] {
-            cancel_fd_checks += run_cancel_fd_userdata(mode, entries)?;
-            close_send_zc_checks += run_close_socket_and_send_zc(mode, entries)?;
+            cancel_fd_checks += protocol::run_cancel_fd_userdata(mode, entries)?;
+            close_send_zc_checks += protocol::run_close_socket_and_send_zc(mode, entries)?;
         }
     }
 
@@ -649,11 +599,14 @@ pub fn run_mode_matrix(
     metrics.insert("ring_entries".to_owned(), json!(ring_entries));
     metrics.insert("mode_matrix_ops".to_owned(), json!(total_ops));
     metrics.insert(
-        "iopoll_direct_status".to_owned(),
-        json!(iopoll_direct_status),
+        "wait_above_sq_cap_ops".to_owned(),
+        json!(wait_above_sq_cap_ops),
+    );
+    metrics.insert(
+        "iopoll_direct_statuses".to_owned(),
+        Value::Object(iopoll_direct_statuses),
     );
     metrics.insert("iopoll_direct_ops".to_owned(), json!(iopoll_direct_ops));
-    metrics.insert("rewind_mixed_supported".to_owned(), json!(rewind_supported));
     metrics.insert("rewind_mixed_ops".to_owned(), json!(rewind_ops));
     metrics.insert(
         "cancel_fd_userdata_checks".to_owned(),
