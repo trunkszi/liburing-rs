@@ -581,3 +581,40 @@ fn invalid_index_cannot_become_blind_query() {
         Err(liburing::UringError::InvalidConfig(_))
     ));
 }
+
+#[test]
+fn short_inventory_keeps_registration_counts() -> Result<()> {
+    use liburing::backend::sys::query_bpf::{
+        IO_URING_QUERY_OPCODES, IoUringQueryHdr, IoUringQueryOpcode,
+    };
+    let (ring, params) = ring(0)?;
+    let target = RegisterTarget::VfsFd(ring.as_raw_fd());
+    let caps = Capabilities::discover(target, params.features)?;
+    if caps.register_opcode_known(0).is_none() {
+        return Ok(());
+    }
+    let mut inventory = IoUringQueryOpcode::default();
+    let mut header = IoUringQueryHdr {
+        query_data: (&raw mut inventory) as u64,
+        query_op: IO_URING_QUERY_OPCODES,
+        size: 40,
+        ..Default::default()
+    };
+    // SAFETY: The sole query borrows a fully sized, zeroed inventory until return.
+    unsafe {
+        register_query(target, &mut header)?;
+    }
+    assert_eq!(header.result, 0);
+    assert_eq!(header.size, 40);
+    assert_eq!(inventory.nr_query_opcodes, 0);
+    assert!(inventory.nr_register_opcodes > 0);
+    assert_eq!(
+        caps.register_opcode_known(inventory.nr_register_opcodes - 1),
+        Some(true)
+    );
+    assert_eq!(
+        caps.register_opcode_known(inventory.nr_register_opcodes),
+        Some(false)
+    );
+    Ok(())
+}

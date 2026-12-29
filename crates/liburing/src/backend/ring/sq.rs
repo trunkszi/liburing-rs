@@ -36,6 +36,9 @@ pub(crate) struct SqState {
     pub published_tail: u32,
     pub meta: SqMeta,
 }
+// The owner touches all cursors together; keep them within one line of storage.
+const _: () = assert!(size_of::<SqState>() <= 64);
+
 /// Exclusive access to persistent owner-local cursors; dropping this view never publishes.
 pub struct SqRing<'a, S: SqeGeometry> {
     pub(crate) state: &'a mut SqState,
@@ -144,6 +147,19 @@ impl<S: SqeGeometry> SqRing<'_, S> {
     /// Does not panic.
     #[hot_inline]
     pub fn publish_and_need_wakeup(&mut self) -> (u32, bool) {
+        let published = self.publish_tail();
+        let wake =
+            if self.state.meta.test(SqMeta::SQPOLL) && (published != 0 || self.unconsumed() != 0) {
+                fence(Ordering::SeqCst);
+                load32(self.state.flags, Ordering::Acquire) & IORING_SQ_NEED_WAKEUP != 0
+            } else {
+                false
+            };
+        (published, wake)
+    }
+
+    #[hot_inline]
+    pub(in crate::backend) fn publish_tail(&mut self) -> u32 {
         let published = self
             .state
             .local_tail
@@ -156,14 +172,7 @@ impl<S: SqeGeometry> SqRing<'_, S> {
                 DRAINED: false
             }));
         }
-        let wake =
-            if self.state.meta.test(SqMeta::SQPOLL) && (published != 0 || self.unconsumed() != 0) {
-                fence(Ordering::SeqCst);
-                load32(self.state.flags, Ordering::Acquire) & IORING_SQ_NEED_WAKEUP != 0
-            } else {
-                false
-            };
-        (published, wake)
+        published
     }
 }
 macro_rules! wide_interface {

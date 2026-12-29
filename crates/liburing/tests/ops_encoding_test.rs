@@ -416,3 +416,30 @@ fn live_msg_ring_siocinq() {
         }
     }
 }
+
+#[test]
+fn oversized_bundles_saturate_length() {
+    use liburing::{
+        id::BufferGroupId,
+        ops::net::{prep_recv_bundle, prep_send_bundle},
+    };
+    let mut sqe = liburing::backend::RawSqe::default();
+    for prep in [prep_send_bundle, prep_recv_bundle] {
+        // SAFETY: This private SQE is never submitted and refers only to a group index.
+        unsafe {
+            prep(&mut sqe, 3, BufferGroupId(1), u32::MAX as usize + 1, 0);
+        }
+        assert_eq!(sqe.len, u32::MAX);
+    }
+}
+
+#[test]
+fn zero_copy_flags_use_low_half() {
+    let mut sqe = liburing::backend::RawSqe::default();
+    let buf = [0_u8; 1];
+    // SAFETY: The SQE and its input are private and never submitted.
+    unsafe {
+        liburing::ops::net::prep_send_zc(&mut sqe, 3, buf.as_ptr(), 1, 0, 0xffff_0009);
+    }
+    assert_eq!(sqe.ioprio, 9);
+}

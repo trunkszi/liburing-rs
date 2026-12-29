@@ -107,7 +107,8 @@ assert_layout!(IoUringBpf, size = 72, align = 8, fields = {
 pub const IO_URING_QUERY_OPCODES: u32 = 0;
 pub const IO_URING_QUERY_ZCRX: u32 = 1;
 pub const IO_URING_QUERY_SCQ: u32 = 2;
-pub const IO_URING_QUERY_MAX: u32 = 3;
+pub const IO_URING_QUERY_ZCRX_EVENT: u32 = 3;
+pub const IO_URING_QUERY_MAX: u32 = 4;
 pub const IO_URING_BPF_FILTER_DENY_REST: u32 = 1;
 pub const IO_URING_BPF_FILTER_SZ_STRICT: u32 = 2;
 pub const IO_URING_BPF_CMD_FILTER: u16 = 1;

@@ -8,9 +8,16 @@
 //! lifetime: retain its buffers until the target's final CQE, and zero-copy send
 //! storage until its required notification CQE. Set `IOSQE_FIXED_FILE` separately
 //! when an ordinary `fd` argument contains a registered-file slot index.
+//!
+//! Byte lengths saturate at `u32::MAX`. Only the low 16 bits of `zc_flags`
+//! are encoded in SQE ioprio. SEND_ZC uses bit 0 for poll-first, bit 2 for a
+//! fixed buffer, bit 3 for usage reporting and bit 5 for vectored input.
+//! Leave reserved bits clear and use the matching helper for each operand type.
 
+mod socket;
 use std::os::fd::RawFd;
 
+pub use socket::*;
 use uarch::prelude::hot_inline;
 
 use super::init_sqe;
@@ -47,6 +54,7 @@ pub unsafe fn prep_send_fixed(sqe: *mut RawSqe, fd: RawFd, buf: *const u8, len: 
 }
 
 /// Prepares SendZc using an existing registered fixed-buffer region.
+/// Adds fixed-buffer selection to the low 16 bits of `zc_flags`.
 /// # Errors
 /// Preparation is infallible; kernel errors arrive in the CQE.
 /// # Panics
@@ -79,8 +87,8 @@ pub unsafe fn prep_send_zc_fixed(
 /// Does not panic.
 /// # Safety
 /// `sqe` must point to one initialized, exclusively owned, writable SQE that
-/// has not been published. `len` must fit `u32`; larger values are truncated by
-/// the Linux entry encoding. `buf` must remain readable for `len` bytes until the target final CQE.
+/// has not been published. The encoded length saturates at `u32::MAX`.
+/// `buf` must remain readable for `len` bytes until the target final CQE.
 #[hot_inline]
 pub unsafe fn prep_send(sqe: *mut RawSqe, fd: RawFd, buf: *const u8, len: usize, flags: i32) {
     // SAFETY: The caller owns initialized SQE storage and retains all referenced
@@ -88,20 +96,21 @@ pub unsafe fn prep_send(sqe: *mut RawSqe, fd: RawFd, buf: *const u8, len: usize,
     unsafe {
         init_sqe(sqe, IORING_OP_SEND, fd);
         (*sqe).addr = buf as u64;
-        (*sqe).len = len as u32;
+        (*sqe).len = len.min(u32::MAX as usize) as u32;
         (*sqe).operation_flags = flags as u32;
     }
 }
 
 /// Prepares a zero-copy socket send with message and zero-copy flags.
+/// Only the low 16 bits of `zc_flags` fit the kernel's ioprio field.
 /// # Errors
 /// Preparation reports no errors; the operation result is returned in its CQE.
 /// # Panics
 /// Does not panic.
 /// # Safety
 /// `sqe` must point to one initialized, exclusively owned, writable SQE that
-/// has not been published. `len` must fit `u32`; larger values are truncated by
-/// the Linux entry encoding. `buf` must remain readable for `len` bytes until the kernel
+/// has not been published. The encoded length saturates at `u32::MAX`.
+/// `buf` must remain readable for `len` bytes until the kernel
 /// relinquishes it. When the send CQE carries `IORING_CQE_F_MORE`, retain storage through its
 /// `IORING_CQE_F_NOTIF` notification, including after cancellation.
 #[hot_inline]
@@ -118,7 +127,7 @@ pub unsafe fn prep_send_zc(
     unsafe {
         init_sqe(sqe, IORING_OP_SEND_ZC, fd);
         (*sqe).addr = buf as u64;
-        (*sqe).len = len as u32;
+        (*sqe).len = len.min(u32::MAX as usize) as u32;
         (*sqe).operation_flags = flags as u32;
         (*sqe).ioprio = zc_flags as u16;
     }
@@ -152,8 +161,8 @@ pub unsafe fn prep_sendmsg(sqe: *mut RawSqe, fd: RawFd, msg: *const libc::msghdr
 /// Does not panic.
 /// # Safety
 /// `sqe` must point to one initialized, exclusively owned, writable SQE that
-/// has not been published. `len` must fit `u32`; larger values are truncated by
-/// the Linux entry encoding. `buf` must remain exclusively writable for `len` bytes until the
+/// has not been published. The encoded length saturates at `u32::MAX`.
+/// `buf` must remain exclusively writable for `len` bytes until the
 /// target final CQE, including while cancellation is pending.
 #[hot_inline]
 pub unsafe fn prep_recv(sqe: *mut RawSqe, fd: RawFd, buf: *mut u8, len: usize, flags: i32) {
@@ -162,7 +171,7 @@ pub unsafe fn prep_recv(sqe: *mut RawSqe, fd: RawFd, buf: *mut u8, len: usize, f
     unsafe {
         init_sqe(sqe, IORING_OP_RECV, fd);
         (*sqe).addr = buf as u64;
-        (*sqe).len = len as u32;
+        (*sqe).len = len.min(u32::MAX as usize) as u32;
         (*sqe).operation_flags = flags as u32;
     }
 }
@@ -208,152 +217,6 @@ pub unsafe fn prep_recvmsg(sqe: *mut RawSqe, fd: RawFd, msg: *mut libc::msghdr, 
         (*sqe).addr = msg as u64;
         (*sqe).len = 1;
         (*sqe).operation_flags = flags;
-    }
-}
-
-/// Prepares a connection to the `addrlen`-byte socket address.
-/// # Errors
-/// Preparation reports no errors; the operation result is returned in its CQE.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must point to one initialized, exclusively owned, writable SQE that
-/// has not been published. `addr` must describe a valid address of `addrlen` bytes and remain
-/// readable until the target final CQE.
-#[hot_inline]
-pub unsafe fn prep_connect(
-    sqe: *mut RawSqe,
-    fd: RawFd,
-    addr: *const libc::sockaddr,
-    addrlen: libc::socklen_t,
-) {
-    // SAFETY: The caller owns initialized SQE storage and retains all referenced
-    // descriptors and DMA operands through the target final completion.
-    unsafe {
-        init_sqe(sqe, IORING_OP_CONNECT, fd);
-        (*sqe).addr = addr as u64;
-        (*sqe).off = u64::from(addrlen);
-    }
-}
-
-/// Prepares one accept with optional peer-address output and accept flags.
-/// # Errors
-/// Preparation reports no errors; the operation result is returned in its CQE.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must point to one initialized, exclusively owned, writable SQE that
-/// has not been published. `addr` and `addrlen` must either both be null or describe exclusive
-/// writable peer-address output that remains alive until the final CQE.
-#[hot_inline]
-pub unsafe fn prep_accept(
-    sqe: *mut RawSqe,
-    fd: RawFd,
-    addr: *mut libc::sockaddr,
-    addrlen: *mut libc::socklen_t,
-    flags: i32,
-) {
-    // SAFETY: The caller owns initialized SQE storage and retains all referenced
-    // descriptors and DMA operands through the target final completion.
-    unsafe {
-        init_sqe(sqe, IORING_OP_ACCEPT, fd);
-        (*sqe).addr = addr as u64;
-        (*sqe).off = addrlen as u64;
-        (*sqe).operation_flags = flags as u32;
-    }
-}
-
-/// Prepares repeated accepts with optional peer-address output.
-/// # Errors
-/// Preparation reports no errors; the operation result is returned in its CQE.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must point to one initialized, exclusively owned, writable SQE that
-/// has not been published. `addr` and `addrlen` must both be null or remain exclusively writable
-/// until the multishot final CQE; shared output may be overwritten by later
-/// accepts. Every nonnegative completion descriptor must be owned or closed.
-#[hot_inline]
-pub unsafe fn prep_multishot_accept(
-    sqe: *mut RawSqe,
-    fd: RawFd,
-    addr: *mut libc::sockaddr,
-    addrlen: *mut libc::socklen_t,
-    flags: i32,
-) {
-    // SAFETY: The caller owns initialized SQE storage and retains all referenced
-    // descriptors and DMA operands through the target final completion.
-    unsafe {
-        init_sqe(sqe, IORING_OP_ACCEPT, fd);
-        (*sqe).addr = addr as u64;
-        (*sqe).off = addrlen as u64;
-        (*sqe).operation_flags = flags as u32;
-        (*sqe).ioprio |= 1;
-    }
-}
-
-/// Prepares SOCKET without publishing the SQE.
-/// # Errors
-/// Preparation is infallible; validation and results arrive in CQEs.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must name exclusive, initialized, unpublished RawSqe storage.
-/// Pointer operands must cover valid readable or exclusively writable storage of the supplied
-/// sizes. If submitted, retain every referenced descriptor, pointer target and registered resource
-/// through final kernel use.
-#[hot_inline]
-pub unsafe fn prep_socket(sqe: *mut RawSqe, domain: i32, kind: i32, protocol: i32, flags: u32) {
-    // SAFETY: Caller guarantees initialized exclusive SQE storage and operand lifetimes.
-    unsafe {
-        init_sqe(sqe, IORING_OP_SOCKET, domain);
-        (*sqe).off = kind as u32 as u64;
-        (*sqe).len = protocol as u32;
-        (*sqe).operation_flags = flags;
-    }
-}
-
-/// Prepares BIND without publishing the SQE.
-/// # Errors
-/// Preparation is infallible; validation and results arrive in CQEs.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must name exclusive, initialized, unpublished RawSqe storage.
-/// Pointer operands must cover valid readable or exclusively writable storage of the supplied
-/// sizes. If submitted, retain every referenced descriptor, pointer target and registered resource
-/// through final kernel use.
-#[hot_inline]
-pub unsafe fn prep_bind(
-    sqe: *mut RawSqe,
-    fd: RawFd,
-    addr: *const libc::sockaddr,
-    len: libc::socklen_t,
-) {
-    // SAFETY: Caller guarantees initialized exclusive SQE storage and operand lifetimes.
-    unsafe {
-        init_sqe(sqe, IORING_OP_BIND, fd);
-        (*sqe).addr = addr as u64;
-        (*sqe).off = len as u64;
-    }
-}
-
-/// Prepares LISTEN without publishing the SQE.
-/// # Errors
-/// Preparation is infallible; validation and results arrive in CQEs.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must name exclusive, initialized, unpublished RawSqe storage.
-/// Pointer operands must cover valid readable or exclusively writable storage of the supplied
-/// sizes. If submitted, retain every referenced descriptor, pointer target and registered resource
-/// through final kernel use.
-#[hot_inline]
-pub unsafe fn prep_listen(sqe: *mut RawSqe, fd: RawFd, backlog: i32) {
-    // SAFETY: Caller guarantees initialized exclusive SQE storage and operand lifetimes.
-    unsafe {
-        init_sqe(sqe, IORING_OP_LISTEN, fd);
-        (*sqe).len = backlog as u32;
     }
 }
 
@@ -465,74 +328,6 @@ pub unsafe fn prep_recv_zc(sqe: *mut RawSqe, fd: RawFd, len: u32, ifq: u32, opti
         (*sqe).ioprio = super::IoOptions::new(options)
             .patch(uarch::bits::BitPatch::EMPTY.with_flag(super::IoOptions::RECV_MULTISHOT, true))
             .raw();
-    }
-}
-
-/// Prepares SOCKET without publishing the SQE.
-/// # Errors
-/// Preparation is infallible; validation and results arrive in CQEs.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must name exclusive, initialized, unpublished RawSqe storage.
-/// If submitted, retain socket/address outputs and fixed-file table; u32::MAX requests kernel slot
-/// allocation.
-#[hot_inline]
-pub unsafe fn prep_socket_direct(
-    sqe: *mut RawSqe,
-    domain: i32,
-    kind: i32,
-    protocol: i32,
-    flags: u32,
-    index: u32,
-) {
-    // SAFETY: Caller guarantees initialized exclusive SQE storage and operand lifetimes.
-    unsafe {
-        prep_socket(sqe, domain, kind, protocol, flags);
-        super::set_target_index(sqe, index);
-    }
-}
-
-/// Prepares ACCEPT without publishing the SQE.
-/// # Errors
-/// Preparation is infallible; validation and results arrive in CQEs.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must name exclusive, initialized, unpublished RawSqe storage.
-/// If submitted, retain socket/address outputs and fixed-file table; u32::MAX requests kernel slot
-/// allocation.
-#[hot_inline]
-pub unsafe fn prep_accept_direct(
-    sqe: *mut RawSqe,
-    fd: RawFd,
-    addr: *mut libc::sockaddr,
-    len: *mut libc::socklen_t,
-    flags: i32,
-    index: u32,
-) {
-    // SAFETY: Caller guarantees initialized exclusive SQE storage and operand lifetimes.
-    unsafe {
-        prep_accept(sqe, fd, addr, len, flags);
-        super::set_target_index(sqe, index);
-    }
-}
-
-/// Prepares ACCEPT without publishing the SQE.
-/// # Errors
-/// Preparation is infallible; validation and results arrive in CQEs.
-/// # Panics
-/// Does not panic.
-/// # Safety
-/// `sqe` must name exclusive, initialized, unpublished RawSqe storage.
-/// If submitted, retain the socket and fixed-file table through the final CQE; account for every
-/// allocated direct slot.
-#[hot_inline]
-pub unsafe fn prep_multishot_accept_direct(sqe: *mut RawSqe, fd: RawFd, flags: i32) {
-    // SAFETY: Caller guarantees initialized exclusive SQE storage and operand lifetimes.
-    unsafe {
-        prep_multishot_accept(sqe, fd, core::ptr::null_mut(), core::ptr::null_mut(), flags);
-        super::set_target_index(sqe, IORING_FILE_INDEX_ALLOC);
     }
 }
 
@@ -668,7 +463,7 @@ pub unsafe fn prep_send_vectored(
     }
 }
 
-/// Prepares SEND_ZC without publishing the SQE.
+/// Adds vectored input to the low 16 bits of `zc_flags` for SEND_ZC.
 /// # Errors
 /// Preparation is infallible; validation and results arrive in CQEs.
 /// # Panics

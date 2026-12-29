@@ -336,6 +336,7 @@ impl FutexWaitV {
 
 /// Wait record borrowed from a live `FutexWord` or `FutexNumaU32`.
 #[derive(Debug, Clone, Copy)]
+#[repr(transparent)]
 pub struct FutexWaiter<'a> {
     record: FutexWaitV,
     _word: PhantomData<&'a ()>,

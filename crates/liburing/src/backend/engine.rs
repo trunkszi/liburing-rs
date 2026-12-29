@@ -112,13 +112,10 @@ impl IoUring {
     /// Does not panic.
     #[uarch::prelude::hot_inline]
     pub fn submission(&mut self) -> SubmissionQueue<'_> {
-        SubmissionQueue(
-            SqRing {
-                state: &mut self.inner.sq,
-                marker: core::marker::PhantomData,
-            },
-            None,
-        )
+        SubmissionQueue(SqRing {
+            state: &mut self.inner.sq,
+            marker: core::marker::PhantomData,
+        })
     }
     /// Acquires an exclusive CQ snapshot with batched head acknowledgment.
     /// # Errors

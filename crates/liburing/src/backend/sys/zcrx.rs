@@ -66,6 +66,7 @@ pub struct IoUringZcrxIfqReg {
     pub offsets: IoUringZcrxOffsets,
     pub zcrx_id: u32,
     pub rx_buf_len: u32,
+    /// Linux 7.3 uses the first word for event_desc. Keep it zero without event registration.
     pub __resv: [u64; 3],
 }
 assert_layout!(IoUringZcrxIfqReg, size = 96, align = 8, fields = {
@@ -110,7 +111,11 @@ pub const IORING_ZCRX_AREA_SHIFT: u32 = 48;
 pub const IORING_ZCRX_AREA_MASK: u64 = 0xffff_0000_0000_0000;
 pub const IORING_ZCRX_AREA_DMABUF: u32 = 1;
 pub const ZCRX_REG_IMPORT: u32 = 1;
+pub const ZCRX_REG_NODEV: u32 = 2;
 pub const ZCRX_FEATURE_RX_PAGE_SIZE: u32 = 1;
+pub const ZCRX_FEATURE_EVENT: u32 = 1 << 1;
 pub const ZCRX_CTRL_FLUSH_RQ: u32 = 0;
 pub const ZCRX_CTRL_EXPORT: u32 = 1;
-pub const ZCRX_CTRL_LAST: u32 = 2;
+pub const ZCRX_CTRL_ARM_EVENT: u32 = 2;
+pub const ZCRX_CTRL_ADD_AREA: u32 = 3;
+pub const ZCRX_CTRL_LAST: u32 = 4;

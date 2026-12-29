@@ -13,7 +13,7 @@ use super::{
     sys::params::*,
 };
 /// Exclusive standard SQ view. Drop publishes only a changed tail.
-pub struct SubmissionQueue<'a>(pub(crate) SqRing<'a, Sqe64>, pub(crate) Option<bool>);
+pub struct SubmissionQueue<'a>(pub(crate) SqRing<'a, Sqe64>);
 impl SubmissionQueue<'_> {
     /// Returns pending initialized physical entries, including published work.
     /// # Errors
@@ -53,20 +53,17 @@ impl SubmissionQueue<'_> {
     /// # Safety
     /// Retain all referenced operands until final completion, including notifications.
     pub unsafe fn push(&mut self, entry: &RawSqe) -> crate::Result<()> {
-        self.1 = None;
         // SAFETY: The caller retains the SQE operands through final kernel use.
         unsafe { self.0.push(entry) }
     }
-    /// Publishes changed entries using the native release/wakeup protocol.
+    /// Publishes a changed tail. Check need_wakeup after publication for SQPOLL.
     /// # Errors
     /// Does not return errors.
     /// # Panics
     /// Does not panic.
     #[uarch::prelude::hot_inline]
     pub fn sync(&mut self) {
-        if self.0.state.local_tail != self.0.state.published_tail {
-            self.1 = Some(self.0.publish_and_need_wakeup().1);
-        }
+        self.0.publish_tail();
     }
     /// Tests CQ overflow work in the acquired SQ flag snapshot.
     /// # Errors
@@ -93,9 +90,6 @@ impl SubmissionQueue<'_> {
     /// Does not panic.
     #[uarch::prelude::hot_inline]
     pub fn need_wakeup(&self) -> bool {
-        if let Some(wake) = self.1 {
-            return wake;
-        }
         fence(Ordering::SeqCst);
         self.0.flags() & IORING_SQ_NEED_WAKEUP != 0
     }

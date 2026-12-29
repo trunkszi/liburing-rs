@@ -14,8 +14,7 @@
 //! Queue views cannot outlive their mapping owner:
 //! ```compile_fail
 //! use liburing::backend::ring::{NativeRing, cq::CqRing, geometry::{Sqe64, Cqe16}};
-//! fn escape() -> CqRing<'static, Cqe16> {
-//!     let mut owner = NativeRing::<Sqe64, Cqe16>::with_params(4, Default::default()).unwrap();
+//! fn escape(mut owner: NativeRing<Sqe64, Cqe16>) -> CqRing<'static, Cqe16> {
 //!     owner.completion()
 //! }
 //! ```
