@@ -1,0 +1,9 @@
+X86 futex2_wait_wake
+"No lost wake between the waiter count and the futex word, and no stale payload after a wake"
+{ 1:EDX=1; }
+ P0                | P1                 ;
+ MOV [data],$1     | XCHG [waiters],EDX ;
+ MOV [word],$1     | MOV EAX,[word]     ;
+ MFENCE            | MOV EBX,[data]     ;
+ MOV EAX,[waiters] |                    ;
+exists ((0:EAX=0 /\ 1:EAX=0) \/ (1:EAX=1 /\ 1:EBX=0))

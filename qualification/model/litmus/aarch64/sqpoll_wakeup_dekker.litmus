@@ -1,0 +1,9 @@
+AArch64 sqpoll_wakeup_dekker
+"Either the application sees NEED_WAKEUP or the SQPOLL thread sees the new tail"
+{ 0:X1=tail; 0:X3=flags; 1:X1=tail; 1:X3=flags; }
+ P0           | P1                 ;
+ MOV W0,#1    | MOV W2,#1          ;
+ STLR W0,[X1] | LDSET W2,W4,[X3]   ;
+ DMB ISH      | DMB ISH            ;
+ LDR W2,[X3]  | LDR W0,[X1]        ;
+exists (0:X2=0 /\ 1:X0=0)

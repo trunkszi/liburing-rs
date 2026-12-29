@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "suites": {
+    "model": [
+      {"case_id": "herd7_x86_sq_tail_release", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_x86_cq_head_release", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_x86_sqpoll_wakeup_dekker", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_x86_pbuf_ring_tail_release", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_x86_futex2_wait_wake", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_arm64_sq_tail_release", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_arm64_cq_head_release", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_arm64_sqpoll_wakeup_dekker", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_arm64_pbuf_ring_tail_release", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "herd7_arm64_futex2_wait_wake", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}},
+      {"case_id": "model_checker_protocol", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"preemption_bound": 2, "timeout_s": 300}, "full": {"preemption_bound": 3, "timeout_s": 3600}}},
+      {"case_id": "neg_missing_sq_release", "negative_control": true, "engines": ["self"], "accept": ["NEG_CAUGHT"], "budget": {"quick": {"timeout_s": 60}, "full": {"timeout_s": 60}}}
+    ],
+    "ub_dma": [
+      {"case_id": "ub_static_borrows_or_san", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"seeds": 2, "timeout_s": 900}, "full": {"seeds": 16, "timeout_s": 7200}}},
+      {"case_id": "poisoned_dma_cancel_wait", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"iterations": 200, "timeout_s": 120}, "full": {"iterations": 20000, "timeout_s": 1800}}},
+      {"case_id": "poisoned_dma_fixed_read_handoff", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"iterations": 200, "timeout_s": 120}, "full": {"iterations": 20000, "timeout_s": 1800}}},
+      {"case_id": "neg_early_release_on_cancel", "negative_control": true, "engines": ["self"], "accept": ["NEG_CAUGHT"], "budget": {"quick": {"iterations": 20, "timeout_s": 120}, "full": {"iterations": 200, "timeout_s": 600}}}
+    ],
+    "stress": [
+      {"case_id": "stress_mode_matrix", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"ring_entries": [4, 8], "operations": 20000, "timeout_s": 180}, "full": {"ring_entries": [4, 8], "operations": 5000000, "timeout_s": 3600}}},
+      {"case_id": "stress_signal_overflow", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"ring_entries": [4, 8], "signal_hz": 2000, "duration_s": 5, "timeout_s": 120}, "full": {"ring_entries": [4, 8], "signal_hz": 10000, "duration_s": 300, "timeout_s": 1200}}},
+      {"case_id": "stress_fault_inject_setup_register", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"max_call_index": 4, "timeout_s": 180}, "full": {"max_call_index": 32, "timeout_s": 1800}}},
+      {"case_id": "neg_drop_enobufs_rearm", "negative_control": true, "engines": ["self"], "accept": ["NEG_CAUGHT"], "budget": {"quick": {"stall_ms": 1000, "timeout_s": 60}, "full": {"stall_ms": 5000, "timeout_s": 120}}}
+    ],
+    "fuzz": [
+      {"case_id": "fuzz_uapi_abi_oracle", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"timeout_s": 600}, "full": {"timeout_s": 600}}},
+      {"case_id": "fuzz_stateful_targets", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"runs_per_target": 20000, "timeout_s": 900}, "full": {"runs_per_target": 5000000, "timeout_s": 14400}}},
+      {"case_id": "neg_uapi_offset_corrupt", "negative_control": true, "engines": ["self"], "accept": ["NEG_CAUGHT"], "budget": {"quick": {"timeout_s": 300}, "full": {"timeout_s": 300}}}
+    ],
+    "paced": [
+      {"case_id": "paced_nop_event_driven", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS"], "budget": {"quick": {"rate_ops_s": 200000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 200000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_nop_sqpoll", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS"], "budget": {"quick": {"rate_ops_s": 200000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 200000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_tcp_pbuf_zc", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS"], "budget": {"quick": {"rate_ops_s": 50000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 50000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_direct_fixed_io", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS", "UNSUPPORTED_KERNEL_FEATURE"], "budget": {"quick": {"rate_ops_s": 5000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 5000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_direct_iopoll", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS", "UNSUPPORTED_KERNEL_FEATURE"], "budget": {"quick": {"rate_ops_s": 5000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 5000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_futex2_same_ccx", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS"], "budget": {"quick": {"rate_ops_s": 100000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 100000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_futex2_cross_ccx", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS"], "budget": {"quick": {"rate_ops_s": 100000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 100000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "paced_futex2_cross_numa", "negative_control": false, "engines": ["self", "liburing-c", "epoll"], "accept": ["PASS", "SKIPPED_SINGLE_NUMA"], "budget": {"quick": {"rate_ops_s": 100000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 100000, "warmup_s": 5, "duration_s": 30, "abba_rounds": 5, "timeout_s": 3600}}},
+      {"case_id": "neg_paced_alloc_or_syscall", "negative_control": true, "engines": ["self"], "accept": ["NEG_CAUGHT"], "budget": {"quick": {"rate_ops_s": 50000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}, "full": {"rate_ops_s": 50000, "warmup_s": 1, "duration_s": 3, "abba_rounds": 1, "timeout_s": 180}}}
+    ],
+    "soak": [
+      {"case_id": "soak_c2c_hitm", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"duration_s": 5, "timeout_s": 180}, "full": {"duration_s": 60, "timeout_s": 900}}},
+      {"case_id": "soak_mixed_stream", "negative_control": false, "engines": ["self"], "accept": ["PASS"], "budget": {"quick": {"duration_s": 20, "teardown_every_s": 2, "timeout_s": 180}, "full": {"duration_s": 3600, "teardown_every_s": 10, "timeout_s": 5400}}},
+      {"case_id": "neg_ring_fd_or_mmap_leak", "negative_control": true, "engines": ["self"], "accept": ["NEG_CAUGHT"], "budget": {"quick": {"cycles": 20, "timeout_s": 120}, "full": {"cycles": 200, "timeout_s": 600}}}
+    ]
+  }
+}

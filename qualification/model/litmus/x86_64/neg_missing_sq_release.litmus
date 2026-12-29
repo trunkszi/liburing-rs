@@ -1,0 +1,7 @@
+X86 neg_missing_sq_release
+"Negative control: the wakeup check without its full fence loses the SQPOLL wakeup"
+{ 1:EBX=1; }
+ P0              | P1                ;
+ MOV [tail],$1   | XCHG [flags],EBX  ;
+ MOV EAX,[flags] | MOV EAX,[tail]    ;
+exists (0:EAX=0 /\ 1:EAX=0)

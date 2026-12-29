@@ -1,0 +1,10 @@
+X86 cq_head_release
+"The kernel may refill a CQE slot only after the application has finished reading it"
+{ }
+ P0            | P1             ;
+ MOV EAX,[cqe] | MOV EAX,[head] ;
+ MOV [head],$1 | CMP EAX,$1     ;
+               | JNE LC00       ;
+               | MOV [cqe],$2   ;
+               | LC00:          ;
+exists (0:EAX=2 /\ 1:EAX=1)

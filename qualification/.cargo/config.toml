@@ -1,0 +1,7 @@
+[net]
+# The git CLI reuses the host's proxy and credential settings.
+git-fetch-with-cli = true
+
+[env]
+# Leak snapshots and syscall counts are process-wide, so cases must not overlap.
+RUST_TEST_THREADS = "1"

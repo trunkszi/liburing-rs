@@ -1,0 +1,7 @@
+X86 sq_tail_release
+"The application publishes an SQE before its tail; the kernel reads both in reverse"
+{ }
+ P0            | P1            ;
+ MOV [sqe],$1  | MOV EAX,[tail] ;
+ MOV [tail],$1 | MOV EBX,[sqe] ;
+exists (1:EAX=1 /\ 1:EBX=0)

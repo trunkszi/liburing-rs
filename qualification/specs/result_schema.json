@@ -1,0 +1,247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "io_uring qualification result",
+  "description": "One line of results.jsonl. The same file is used by every repository that takes part in the comparison.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "engine",
+    "mode",
+    "suite",
+    "case_id",
+    "status",
+    "negative_control",
+    "elapsed_ms",
+    "metrics",
+    "command",
+    "log_path",
+    "host",
+    "git_sha"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "engine": {
+      "enum": [
+        "liburing-rs",
+        "uring",
+        "liburing-c",
+        "epoll"
+      ]
+    },
+    "mode": {
+      "enum": [
+        "quick",
+        "full"
+      ]
+    },
+    "suite": {
+      "enum": [
+        "model",
+        "ub_dma",
+        "stress",
+        "fuzz",
+        "paced",
+        "soak"
+      ]
+    },
+    "case_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "status": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "NEG_CAUGHT",
+        "UNSUPPORTED_KERNEL_FEATURE",
+        "UNAVAILABLE",
+        "SKIPPED_SINGLE_NUMA"
+      ]
+    },
+    "negative_control": {
+      "type": "boolean"
+    },
+    "elapsed_ms": {
+      "type": "number",
+      "minimum": 0
+    },
+    "metrics": {
+      "type": "object"
+    },
+    "command": {
+      "type": "string"
+    },
+    "log_path": {
+      "type": "string",
+      "description": "Relative to the output directory; empty when nothing ran.",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$)).*$"
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "kernel",
+        "cpu",
+        "numa_nodes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kernel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "numa_nodes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "git_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "negative_control": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "enum": [
+              "NEG_CAUGHT",
+              "FAIL",
+              "UNAVAILABLE"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "status": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "UNSUPPORTED_KERNEL_FEATURE",
+              "UNAVAILABLE",
+              "SKIPPED_SINGLE_NUMA"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "PASS",
+              "NEG_CAUGHT"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "command": {
+            "minLength": 1
+          },
+          "log_path": {
+            "minLength": 1
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "metrics": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "suite": {
+            "const": "paced"
+          },
+          "status": {
+            "enum": [
+              "PASS",
+              "NEG_CAUGHT"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "metrics": {
+            "required": [
+              "p50_ns",
+              "p99_ns",
+              "p999_ns",
+              "p9999_ns",
+              "max_ns",
+              "throughput_ops_s",
+              "steady_allocs",
+              "steady_extra_syscalls"
+            ],
+            "properties": {
+              "p50_ns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p99_ns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p999_ns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "p9999_ns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "max_ns": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "throughput_ops_s": {
+                "type": "number",
+                "minimum": 0
+              },
+              "steady_allocs": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "steady_extra_syscalls": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

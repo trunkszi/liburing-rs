@@ -1,0 +1,8 @@
+X86 pbuf_ring_tail_release
+"A provided buffer becomes selectable only with its complete descriptor"
+{ }
+ P0            | P1             ;
+ MOV [addr],$1 | MOV EAX,[tail] ;
+ MOV [len],$1  | MOV EBX,[addr] ;
+ MOV [tail],$1 | MOV ECX,[len]  ;
+exists (1:EAX=1 /\ (1:EBX=0 \/ 1:ECX=0))

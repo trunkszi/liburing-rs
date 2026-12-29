@@ -1,0 +1,54 @@
+[workspace]
+members = ["harness", "model", "ub_dma", "stress", "paced", "soak"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+qual-harness = { path = "harness" }
+liburing = { path = "../crates/liburing", default-features = false }
+uarch = { git = "https://github.com/trunkszi/uarch-rs.git", branch = "main", default-features = false }
+libc = { version = "0.2", default-features = false }
+mimalloc = { version = "0.1", default-features = false }
+loom = { version = "0.7", default-features = false }
+hdrhistogram = { version = "7", default-features = false }
+crc32fast = { version = "1", default-features = false, features = ["std"] }
+clap = { version = "4", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+cc = { version = "1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+let_underscore_must_use = "deny"
+redundant_clone = "deny"
+clone_on_copy = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev]
+debug = false
+strip = "debuginfo"
+incremental = false
+
+[profile.test]
+inherits = "dev"
+
+[profile.release]
+lto = "thin"
+panic = "abort"
+incremental = false

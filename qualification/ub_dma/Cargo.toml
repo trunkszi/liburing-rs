@@ -1,0 +1,20 @@
+[package]
+name = "qual-ub-dma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+liburing = { workspace = true }
+uarch = { workspace = true }
+libc = { workspace = true }
+qual-harness = { workspace = true }
+
+# Miri cannot execute the allocator's C code.
+[target.'cfg(not(miri))'.dependencies]
+mimalloc = { workspace = true }
+
+[lints]
+workspace = true
