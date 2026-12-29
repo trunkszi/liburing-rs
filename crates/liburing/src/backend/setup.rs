@@ -109,6 +109,43 @@ fn user_memory<S: SqeGeometry, C: CqeGeometry>(
     params.cq_off.user_addr = memory.rings.as_ptr() as u64;
     Ok(Some(memory))
 }
+/// Holds asynchronous signals pending on the calling thread; Drop restores its previous mask.
+struct AsyncSignalGuard(libc::sigset_t);
+impl AsyncSignalGuard {
+    #[cold_sink]
+    fn block() -> Option<Self> {
+        // SAFETY: Zeroed signal sets are valid storage; every pointer names a live local and the
+        // call changes only the calling thread's mask.
+        unsafe {
+            let mut block = core::mem::zeroed();
+            libc::sigfillset(&mut block);
+            // Thread-directed faults and seccomp traps kill the process when blocked.
+            for signal in [
+                libc::SIGILL,
+                libc::SIGTRAP,
+                libc::SIGBUS,
+                libc::SIGFPE,
+                libc::SIGKILL,
+                libc::SIGSEGV,
+                libc::SIGSTOP,
+                libc::SIGSYS,
+            ] {
+                libc::sigdelset(&mut block, signal);
+            }
+            let mut previous = core::mem::zeroed();
+            (libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut previous) == 0)
+                .then_some(Self(previous))
+        }
+    }
+}
+impl Drop for AsyncSignalGuard {
+    fn drop(&mut self) {
+        // SAFETY: The set was captured from this thread by a successful block call.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, core::ptr::null_mut());
+        }
+    }
+}
 /// Creates an exact raw ring without silently dropping caller flags or changing geometry.
 /// setup returns a complete owner, or rolls back every adopted mapping/handle on failure.
 /// # Errors
@@ -123,9 +160,18 @@ pub fn setup<S: SqeGeometry, C: CqeGeometry>(
     sys::ensure_kernel_baseline_6_16()?;
     validate::<S, C>(entries, &mut params)?;
     let memory = user_memory::<S, C>(entries, &mut params)?;
-    // SAFETY: params is initialized and exclusive. Any NO_MMAP addresses name retained guarded
-    // allocations; failed setup rolls back kernel pins before returning the negative errno.
-    let result = unsafe { sys::sys_io_uring_setup(entries, &raw mut params) };
+    let sqpoll_user_memory = IORING_SETUP_SQPOLL | IORING_SETUP_NO_MMAP;
+    let result = {
+        // A signal during SQ thread creation makes the kernel restart setup transparently. The
+        // aborted ring still pins the same user memory, and its deferred teardown writes a zero CQ
+        // tail into the live ring.
+        let _signals = (params.flags & sqpoll_user_memory == sqpoll_user_memory)
+            .then(AsyncSignalGuard::block)
+            .flatten();
+        // SAFETY: params is initialized and exclusive. Any NO_MMAP addresses name retained guarded
+        // allocations; kernel pins keep their pages valid if a failed setup is torn down later.
+        unsafe { sys::sys_io_uring_setup(entries, &raw mut params) }
+    };
     if result < 0 {
         return Err(UringError::cold_ring_init(result));
     }
