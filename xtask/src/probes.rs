@@ -148,7 +148,7 @@ pub struct Probe {
     pub wide_immediate: WideImmediate,
     /// Conditional jumps kept for highly predictable guards.
     pub max_jumps: usize,
-    /// Guards whose expected direction must reach LLVM as a branch weight.
+    /// Guards that must reach LLVM with weights marking one side as rare.
     pub min_weighted_guards: usize,
     /// Native size budget in bytes.
     pub max_bytes: u64,
@@ -310,7 +310,7 @@ pub const PROBES: [Probe; 10] = [
         leaf: false,
         wide_immediate: WideImmediate::Always,
         max_jumps: 8,
-        min_weighted_guards: 2,
+        min_weighted_guards: 3,
         max_bytes: 352,
         max_rthroughput: 20.0,
         workload: |count| {
