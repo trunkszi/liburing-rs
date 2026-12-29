@@ -55,14 +55,16 @@ fn pbuf_ring_tail_release() {
 #[test]
 fn cq_head_release() {
     loom::model(|| {
-        let slot = Arc::new((AtomicUsize::new(1), AtomicUsize::new(0)));
+        // The CQE is ordinary memory. Loom must check the read happens before slot reuse,
+        // even when the application happens to observe the old value.
+        let slot = Arc::new((loom::cell::Cell::new(1), AtomicUsize::new(0)));
         let kernel = slot.clone();
         let task = thread::spawn(move || {
             if kernel.1.load(Acquire) == 1 {
-                kernel.0.store(2, Relaxed);
+                kernel.0.set(2);
             }
         });
-        let cqe = slot.0.load(Relaxed);
+        let cqe = slot.0.get();
         slot.1.store(1, Release);
         task.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
         assert_eq!(cqe, 1);
