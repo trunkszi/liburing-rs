@@ -222,7 +222,8 @@ impl FixedBufferPool {
         alignment: usize,
     ) -> Result<Self> {
         let ring = NonNull::new(ring).ok_or_else(|| error(libc::EINVAL))?;
-        // SAFETY: The caller guarantees the stable ring and exclusive registration lifetime.
+        // SAFETY: The caller guarantees the live ring descriptor and exclusive registration
+        // lifetime.
         unsafe {
             Self::with_target(
                 RegisterTarget::VfsFd(ring.as_ref().as_raw_fd()),

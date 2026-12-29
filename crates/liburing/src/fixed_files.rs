@@ -256,7 +256,7 @@ impl FixedFileTable {
         let ring = self.ring;
         self.grow_with(min_capacity, |files| {
             // SAFETY: Construction guarantees exclusive registration ownership
-            // on a live stable ring. The slice remains valid throughout the
+            // on a live ring descriptor. The slice remains valid throughout the
             // copying syscall; None requests unregistration without a buffer.
             unsafe {
                 match files {
@@ -556,7 +556,7 @@ impl FixedFileTable {
         Ok(())
     }
 
-    #[inline(always)]
+    #[hot_inline]
     fn occupied(&self, slot: UringFileSlot) -> Result<RawFd> {
         self.get(slot).ok_or_else(|| invalid_slot_err(slot.0))
     }

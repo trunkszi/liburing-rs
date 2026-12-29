@@ -27,16 +27,14 @@ impl CompletionSocketIo {
                 completion.operation_id.subsystem_id().raw(),
             ));
         }
-        let Some(metadata) = self
-            .operations
-            .get(key.slot())
-            .and_then(Option::as_ref)
-            .filter(|op| op.key == key)
-        else {
+        let Some(entry) = self.operations.entry(key) else {
             return self
                 .retry_closed(completion, &mut deliver)
                 .unwrap_or(Err(UringError::InvalidPayload(key.payload().0)));
         };
+        let metadata = entry
+            .as_ref()
+            .ok_or(UringError::InvalidPayload(key.payload().0))?;
         if context.current_key != Some(key)
             || (matches!(metadata.kind, SocketOperationKind::Receive)
                 && context.selected_buffer_group() != Some(self.config.receive_group))
@@ -52,7 +50,7 @@ impl CompletionSocketIo {
             if matches!(kind, SocketOperationKind::Send { .. }) {
                 drop(context.take_completed_buffer());
             }
-            let operation = self.operations[key.slot()]
+            let operation = entry
                 .take()
                 .ok_or(UringError::InvalidPayload(key.payload().0))?;
             self.active_operations -= 1;

@@ -13,6 +13,8 @@ use std::{
     rc::Rc,
 };
 
+use uarch::prelude::{cold_sink, hot_inline};
+
 use crate::{
     Proactor, Result, SubsystemId, UringError,
     backend::sys::{STATX_DIOALIGN, Statx, sys_statx},
@@ -345,7 +347,7 @@ fn stage_context(
 
 /// # Safety
 /// The caller retains aligned DMA operands and exclusive SQE storage until final completion.
-#[inline(always)]
+#[hot_inline]
 unsafe fn prepare_fixed(
     sqe: *mut crate::backend::RawSqe,
     fd: RawFd,
@@ -364,8 +366,7 @@ unsafe fn prepare_fixed(
     }
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn release_unsubmitted(buffer: InFlightWaitingBuffer) -> Result<()> {
     // SAFETY: No staged or published SQE refers to this buffer. Completing it
     // returns the slot to the pool instead of quarantining a request that was
@@ -452,8 +453,7 @@ fn read_poll_flag(path: &str) -> Result<Option<bool>> {
     }
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn last_error(operation: &'static str) -> UringError {
     UringError::syscalls(
         operation,
@@ -475,8 +475,7 @@ fn block_device_id(stat: &libc::stat) -> libc::dev_t {
 #[path = "../tests/direct_file/unit.rs"]
 mod unit_alignment;
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn direct_error(message: &'static str) -> UringError {
     UringError::InvalidConfig(message)
 }

@@ -772,3 +772,21 @@ fn slab_checkout_uses_aligned_contiguous_bytes() -> Result<(), Box<dyn std::erro
     }
     Ok(())
 }
+
+#[test]
+fn empty_segment_waits_for_final_selection() -> liburing::Result<()> {
+    let mut ring = backend::IoUring::new(8)?;
+    // SAFETY: This isolated group is never referenced by a kernel request.
+    let buffers = unsafe { BufferRing::new_incremental(&mut ring, 1, 64, BufferGroupId(91))? };
+    let selected = backend::IORING_CQE_F_BUFFER;
+    // SAFETY: Simulate two ordered handoffs for the idle group. The empty
+    // segments expose no memory and no kernel operation can select the buffer.
+    let first = unsafe { buffers.lease_from_cqe(selected | (1 << 4), 0)? };
+    assert!(first.is_empty());
+    drop(first);
+    assert_eq!(buffers.returned_count(), 0);
+    // SAFETY: The final synthetic segment ends the same idle selection.
+    drop(unsafe { buffers.lease_from_cqe(selected, 0)? });
+    assert_eq!(buffers.returned_count(), 1);
+    Ok(())
+}

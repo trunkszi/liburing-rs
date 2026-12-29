@@ -330,3 +330,15 @@ fn detachment_waits_for_dma_retirement() -> Result<()> {
     assert!(owner.upgrade().is_none());
     Ok(())
 }
+
+#[test]
+fn fixed_storage_owns_whole_pages() -> Result<()> {
+    let page = crate::backend::mapping::page_size()?;
+    for size in [17, page + 1] {
+        let bytes = aligned::AlignedBytes::allocate(size, 64)?;
+        assert_eq!(bytes.as_ptr().addr() % page, 0);
+        assert_eq!(bytes.len(), size.next_multiple_of(page));
+        assert!(aligned::AlignedBytes::layout(size, 64)?.align() >= page);
+    }
+    Ok(())
+}

@@ -103,7 +103,7 @@ impl BufferRing {
         group: BufferGroupId,
     ) -> Result<Self> {
         let ring = NonNull::new(ring).ok_or_else(|| invalid("null io_uring pointer"))?;
-        // SAFETY: The caller guarantees a live stable ring and exclusive group ownership.
+        // SAFETY: The caller guarantees a live ring descriptor and exclusive group ownership.
         unsafe {
             Self::with_target(
                 RegisterTarget::VfsFd(ring.as_ref().as_raw_fd()),
