@@ -3,11 +3,8 @@
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
 use clap::Parser;
-use qual_harness::{
-    outcome::{Engine, Outcome, OutcomeWriter, Status},
-    resources::ResourceSnapshot,
-};
-use qual_stress::{check_no_leaks, enobufs, matrix};
+use qual_harness::outcome::{Engine, Outcome, OutcomeWriter, Status};
+use qual_stress::{enobufs, matrix, run_checked_for_leaks};
 use serde_json::{Map, Value, json};
 
 #[global_allocator]
@@ -48,18 +45,11 @@ fn write_outcome(path: &PathBuf, outcome: &Outcome<'_>) -> ExitCode {
 fn main() -> ExitCode {
     let args = Args::parse();
     let started = Instant::now();
-    let before = match ResourceSnapshot::capture() {
-        Ok(snap) => snap,
-        Err(err) => {
-            eprintln!("mode_matrix_stress: snapshot failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
 
     if args.neg_drop_enobufs_rearm {
-        let outcome = match enobufs::run_neg_drop_rearm(args.stall_ms)
-            .and_then(|res| check_no_leaks(&before, "neg_drop_enobufs_rearm").map(|()| res))
-        {
+        let outcome = match run_checked_for_leaks("neg_drop_enobufs_rearm", || {
+            enobufs::run_neg_drop_rearm(args.stall_ms)
+        }) {
             Ok(res) if res.enobufs_observed && res.stall_detected => {
                 let mut metrics = Map::new();
                 metrics.insert("enobufs_observed".to_owned(), json!(true));
@@ -112,9 +102,9 @@ fn main() -> ExitCode {
             .map_or_else(|| PathBuf::from("."), PathBuf::from)
     });
 
-    let outcome = match matrix::run_mode_matrix(&args.ring_entries, args.operations, &direct_dir)
-        .and_then(|metrics| check_no_leaks(&before, "stress_mode_matrix").map(|()| metrics))
-    {
+    let outcome = match run_checked_for_leaks("stress_mode_matrix", || {
+        matrix::run_mode_matrix(&args.ring_entries, args.operations, &direct_dir)
+    }) {
         Ok(metrics) => Outcome {
             engine: Engine::LiburingRs,
             case_id: "stress_mode_matrix",

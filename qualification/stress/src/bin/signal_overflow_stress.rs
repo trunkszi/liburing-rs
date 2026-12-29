@@ -33,9 +33,10 @@ use liburing::{
 use qual_harness::{
     frame::{FRAME_HEADER, SequenceOracle, decode_frame, encode_frame},
     outcome::{Engine, Outcome, OutcomeWriter, Status},
-    resources::ResourceSnapshot,
 };
-use qual_stress::{StressResult, check_no_leaks, err_ctx, pin_owner_and_sq_cpu, retry_eintr};
+use qual_stress::{
+    StressResult, err_ctx, pin_owner_and_sq_cpu, retry_eintr, run_checked_for_leaks,
+};
 use serde_json::{Map, Value, json};
 
 #[global_allocator]
@@ -718,17 +719,8 @@ fn run_stress(args: &Args) -> StressResult<Map<String, Value>> {
 fn main() -> ExitCode {
     let args = Args::parse();
     let started = Instant::now();
-    let before = match ResourceSnapshot::capture() {
-        Ok(snap) => snap,
-        Err(err) => {
-            eprintln!("signal_overflow_stress: snapshot failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
 
-    let outcome = match run_stress(&args)
-        .and_then(|metrics| check_no_leaks(&before, "stress_signal_overflow").map(|()| metrics))
-    {
+    let outcome = match run_checked_for_leaks("stress_signal_overflow", || run_stress(&args)) {
         Ok(metrics) => Outcome {
             engine: Engine::LiburingRs,
             case_id: "stress_signal_overflow",
