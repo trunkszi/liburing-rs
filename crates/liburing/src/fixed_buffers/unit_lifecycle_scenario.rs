@@ -309,10 +309,13 @@ fn full_width_generation_survives_packed_boundary() -> Result<()> {
 }
 
 #[test]
-fn detached_handle_keeps_storage_without_registration() -> Result<()> {
+fn detachment_waits_for_dma_retirement() -> Result<()> {
     let mut pool = pool(2);
     let mut handle = pool.checkout()?;
-    let token = pool.checkout()?.into_in_flight();
+    let mut token = pool.checkout()?.into_in_flight();
+    assert!(!pool.force_unregister_for_drop());
+    assert!(pool.inner.registered.get());
+    token.quarantine()?;
     assert!(!pool.force_unregister_for_drop());
     assert!(pool.inner.registered.get());
     // SAFETY: The mock registration never published this token.
