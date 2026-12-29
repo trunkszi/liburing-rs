@@ -88,7 +88,7 @@ impl KernelTimespec {
 impl From<std::time::Duration> for KernelTimespec {
     fn from(d: std::time::Duration) -> Self {
         Self {
-            tv_sec: d.as_secs() as i64,
+            tv_sec: d.as_secs().min(i64::MAX as u64) as i64,
             tv_nsec: d.subsec_nanos() as i64,
         }
     }

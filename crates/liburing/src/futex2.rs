@@ -11,3 +11,8 @@ pub use syscalls::{
     sys_futex_wake,
 };
 pub use word::{FutexFlags, FutexNumaU32, FutexWaitV, FutexWaiter, FutexWord};
+
+/// A cache-isolated word for independently contended wait queues.
+pub type IsolatedFutexWord = uarch::layout::Isolated<FutexWord>;
+/// A cache-isolated NUMA word with room for kernel node writeback.
+pub type IsolatedFutexNumaU32 = uarch::layout::Isolated<FutexNumaU32>;

@@ -622,3 +622,16 @@ fn plain_word_numa_flag_spares_neighbor() {
     assert_eq!(errno_of(wait_err), libc::EAGAIN);
     assert_eq!(neighbor.plain, -1);
 }
+
+#[test]
+fn isolated_words_preserve_compact_abi() {
+    use liburing::futex2::{IsolatedFutexNumaU32, IsolatedFutexWord};
+    assert_eq!(size_of::<FutexWord>(), 4);
+    assert_eq!(size_of::<FutexNumaU32>(), 8);
+    assert_eq!(size_of::<FutexWaiter<'_>>(), size_of::<FutexWaitV>());
+    assert_eq!(align_of::<FutexWaiter<'_>>(), align_of::<FutexWaitV>());
+    assert_eq!(size_of::<IsolatedFutexWord>(), 128);
+    assert_eq!(size_of::<IsolatedFutexNumaU32>(), 128);
+    assert_eq!(align_of::<IsolatedFutexWord>(), 128);
+    assert_eq!(align_of::<IsolatedFutexNumaU32>(), 128);
+}

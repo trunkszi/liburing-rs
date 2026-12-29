@@ -54,13 +54,13 @@ macro_rules! operation {
             /// Does not panic.
             #[uarch::prelude::hot_inline]
             pub fn buf_group(mut self,group:u16)->Self {self.0.buf_index=group;self}
-            /// Sets zero-copy send flags.
+            /// Adds zero-copy flags without clearing buffer selection or multishot mode.
             /// # Errors
             /// Validation is deferred to the kernel.
             /// # Panics
             /// Does not panic.
             #[uarch::prelude::hot_inline]
-            pub fn zc_flags(mut self,flags:u16)->Self {self.0.ioprio=flags;self}
+            pub fn zc_flags(mut self,flags:u16)->Self {self.0.ioprio|=flags;self}
             /// Selects a fixed zero-copy send buffer.
             /// # Errors
             /// Validation is deferred to the kernel.

@@ -397,14 +397,11 @@ pub fn futex_waitv(
     timeout: Option<&KernelTimespec>,
     clockid: libc::clockid_t,
 ) -> Result<usize> {
-    if waiters.is_empty() || waiters.len() > WAITV_MAX {
-        return Err(reject("futex_waitv"));
+    // SAFETY: FutexWaiter is transparent over FutexWaitV; the borrowed slice
+    // keeps both the records and their word operands live for the syscall.
+    unsafe {
+        let records =
+            core::slice::from_raw_parts(waiters.as_ptr().cast::<FutexWaitV>(), waiters.len());
+        sys_futex_waitv(records, 0, timeout, clockid)
     }
-    let mut records = [FutexWaitV::new(); WAITV_MAX];
-    let len = waiters.len();
-    for (slot, waiter) in records.iter_mut().zip(waiters.iter()) {
-        *slot = waiter.as_waitv();
-    }
-    // SAFETY: Each record was built from a word borrowed for this call, and `len` is in range.
-    unsafe { sys_futex_waitv(&records[..len], 0, timeout, clockid) }
 }

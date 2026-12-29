@@ -73,7 +73,7 @@ impl<S: SqeGeometry> RewindSq<'_, S> {
             ));
         }
         let units = if S::MIXED { 2 } else { 1 };
-        if self.state.local_tail > self.state.entries - units {
+        if self.state.entries.saturating_sub(self.state.local_tail) < units {
             return Err(UringError::SqRingFull);
         }
         // SAFETY: The exclusive prefix reserves all bytes, including the second physical unit.

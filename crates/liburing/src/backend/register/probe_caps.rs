@@ -91,6 +91,7 @@ pub unsafe fn register_query(target: RegisterTarget, header: &mut IoUringQueryHd
 }
 
 /// Reads the kernel-wide opcode inventory, independently of per-ring feature negotiation.
+/// A legacy 40-byte response leaves `nr_query_opcodes` at zero.
 /// # Errors
 /// Returns syscall errors, per-query errors, or a truncated inventory error.
 /// # Panics
@@ -109,7 +110,8 @@ pub fn query_opcode_inventory(target: RegisterTarget) -> Result<IoUringQueryOpco
     if header.result < 0 {
         return Err(UringError::syscalls("io_uring_query", header.result));
     }
-    if header.size < size_of::<IoUringQueryOpcode>() as u32 {
+    // Older inventories end after sqe_flags. The zeroed suffix denotes absent counts.
+    if header.size < core::mem::offset_of!(IoUringQueryOpcode, nr_query_opcodes) as u32 {
         return Err(UringError::UnsupportedCapability(
             "truncated opcode inventory",
         ));

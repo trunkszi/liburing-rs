@@ -60,6 +60,11 @@ fn validate<S: SqeGeometry, C: CqeGeometry>(
             "SQ_REWIND requires NO_SQARRAY and forbids SQPOLL",
         ));
     }
+    if S::MIXED && entries < 2 {
+        return Err(UringError::InvalidTopology(
+            "mixed SQ requires two units for wide entries",
+        ));
+    }
     if S::MIXED && params.flags & IORING_SETUP_SQ_REWIND == 0 && entries <= 2 {
         return Err(UringError::InvalidTopology(
             "mixed SQ requires capacity for atomic pad plus wide reservation",
@@ -148,6 +153,7 @@ pub fn setup<S: SqeGeometry, C: CqeGeometry>(
         || params.cq_entries == 0
         || !params.cq_entries.is_power_of_two()
         || params.cq_entries > 65536
+        || (S::MIXED && params.sq_entries < 2)
         || (S::MIXED && params.flags & IORING_SETUP_SQ_REWIND == 0 && params.sq_entries < 4)
         || (C::MIXED && params.cq_entries < 2)
     {

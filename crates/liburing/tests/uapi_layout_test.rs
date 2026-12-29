@@ -136,18 +136,20 @@ fn linux_header_source() -> String {
         .map(std::path::PathBuf::from)
         .filter(|root| root.join("linux/io_uring.h").is_file());
     let pinned = [
+        include_str!("fixtures/uapi_7_3/zcrx.h"),
         concat!(
-            include_str!("fixtures/uapi_7_0/io_uring_part1.h"),
-            include_str!("fixtures/uapi_7_0/io_uring_part2.h")
+            include_str!("fixtures/uapi_7_3/io_uring_part1.h"),
+            include_str!("fixtures/uapi_7_3/io_uring_part2.h")
         ),
-        include_str!("fixtures/uapi_7_0/futex.h"),
-        include_str!("fixtures/uapi_7_0/query.h"),
-        include_str!("fixtures/uapi_7_0/bpf_filter.h"),
+        include_str!("fixtures/uapi_7_3/futex.h"),
+        include_str!("fixtures/uapi_7_3/query.h"),
+        include_str!("fixtures/uapi_7_3/bpf_filter.h"),
     ];
     let mut source = String::from(
         "#include <stddef.h>\n#include <linux/stddef.h>\n#include <asm/unistd.h>\n#define __user\n",
     );
     for (name, fixture) in [
+        "linux/io_uring/zcrx.h",
         "linux/io_uring.h",
         "linux/futex.h",
         "linux/io_uring/query.h",
@@ -164,7 +166,11 @@ fn linux_header_source() -> String {
             },
         );
         // compiler.h supplies kernel-only annotations, not UAPI layout. __user is erased above.
-        source.push_str(&header.replace("#include <linux/compiler.h>", ""));
+        source.push_str(
+            &header
+                .replace("#include <linux/compiler.h>", "")
+                .replace("#include <linux/io_uring/zcrx.h>", ""),
+        );
         source.push('\n');
     }
     source.push_str(
@@ -293,7 +299,12 @@ fn records_match_independent_c_layout() {
     c_layout!(source, IoUringZcrxCqe, "io_uring_zcrx_cqe", {off => "off", __pad => "__pad"});
     c_layout!(source, IoUringZcrxOffsets, "io_uring_zcrx_offsets", {head => "head", tail => "tail", rqes => "rqes", __resv2 => "__resv2", __resv => "__resv"});
     c_layout!(source, IoUringZcrxAreaReg, "io_uring_zcrx_area_reg", {addr => "addr", len => "len", rq_area_token => "rq_area_token", flags => "flags", dmabuf_fd => "dmabuf_fd", __resv2 => "__resv2"});
-    c_layout!(source, IoUringZcrxIfqReg, "io_uring_zcrx_ifq_reg", {if_idx => "if_idx", if_rxq => "if_rxq", rq_entries => "rq_entries", flags => "flags", area_ptr => "area_ptr", region_ptr => "region_ptr", offsets => "offsets", zcrx_id => "zcrx_id", rx_buf_len => "rx_buf_len", __resv => "__resv"});
+    c_layout!(source, IoUringZcrxIfqReg, "io_uring_zcrx_ifq_reg", {if_idx => "if_idx", if_rxq => "if_rxq", rq_entries => "rq_entries", flags => "flags", area_ptr => "area_ptr", region_ptr => "region_ptr", offsets => "offsets", zcrx_id => "zcrx_id", rx_buf_len => "rx_buf_len", __resv => "event_desc"});
+    // The first legacy reserved word is now event_desc. The remaining two stay reserved.
+    source.push_str(
+        "_Static_assert(offsetof(struct io_uring_zcrx_ifq_reg, __resv) == 80, \"ifq reserved \
+         tail\");\n",
+    );
     c_layout!(source, ZcrxCtrlFlushRq, "zcrx_ctrl_flush_rq", {__resv => "__resv"});
     c_layout!(source, ZcrxCtrlExport, "zcrx_ctrl_export", {zcrx_fd => "zcrx_fd", __resv1 => "__resv1"});
     c_layout!(source, ZcrxCtrl, "zcrx_ctrl", {zcrx_id => "zcrx_id", op => "op", __resv => "__resv", payload => "zc_export"});
@@ -424,9 +435,13 @@ fn constants_match_kernel_inventory() {
     check!(zcrx::IORING_ZCRX_AREA_MASK);
     check!(zcrx::IORING_ZCRX_AREA_DMABUF);
     check!(zcrx::ZCRX_REG_IMPORT);
+    check!(zcrx::ZCRX_REG_NODEV);
     check!(zcrx::ZCRX_FEATURE_RX_PAGE_SIZE);
+    check!(zcrx::ZCRX_FEATURE_EVENT);
     check!(zcrx::ZCRX_CTRL_FLUSH_RQ);
     check!(zcrx::ZCRX_CTRL_EXPORT);
+    check!(zcrx::ZCRX_CTRL_ARM_EVENT);
+    check!(zcrx::ZCRX_CTRL_ADD_AREA);
     check!(zcrx::ZCRX_CTRL_LAST, "__ZCRX_CTRL_LAST");
     check!(sys::SYS_IO_URING_SETUP, "__NR_io_uring_setup");
     check!(sys::SYS_IO_URING_ENTER, "__NR_io_uring_enter");
@@ -496,6 +511,7 @@ fn constants_match_kernel_inventory() {
     check!(query_bpf::IO_URING_QUERY_OPCODES);
     check!(query_bpf::IO_URING_QUERY_ZCRX);
     check!(query_bpf::IO_URING_QUERY_SCQ);
+    check!(query_bpf::IO_URING_QUERY_ZCRX_EVENT);
     check!(query_bpf::IO_URING_QUERY_MAX, "__IO_URING_QUERY_MAX");
     check!(query_bpf::IO_URING_BPF_FILTER_DENY_REST);
     check!(query_bpf::IO_URING_BPF_FILTER_SZ_STRICT);

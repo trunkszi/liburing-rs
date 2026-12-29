@@ -38,17 +38,23 @@ impl Submitter<'_> {
             .published_tail
             .wrapping_sub(load32(state.head, Ordering::Acquire));
         let mut flags = 0;
-        let sqpoll = self.ring.params().raw().flags & IORING_SETUP_SQPOLL != 0;
+        let setup = self.ring.params().raw().flags;
+        let sqpoll = setup & IORING_SETUP_SQPOLL != 0;
+        if sqpoll && submit != 0 {
+            fence(Ordering::SeqCst);
+        }
+        let sq_flags = load32(state.flags, Ordering::Acquire);
         if sqpoll {
-            if submit != 0 {
-                fence(Ordering::SeqCst);
-                if load32(state.flags, Ordering::Acquire) & IORING_SQ_NEED_WAKEUP != 0 {
-                    flags |= IORING_ENTER_SQ_WAKEUP;
-                }
+            if submit != 0 && sq_flags & IORING_SQ_NEED_WAKEUP != 0 {
+                flags |= IORING_ENTER_SQ_WAKEUP;
             }
             submit = 0;
         }
-        if want != 0 || self.ring.params().raw().flags & IORING_SETUP_IOPOLL != 0 {
+        if want != 0
+            || args.is_some()
+            || setup & IORING_SETUP_IOPOLL != 0
+            || sq_flags & (IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN) != 0
+        {
             flags |= IORING_ENTER_GETEVENTS;
         }
         let (arg, len) = if let Some(args) = args {
