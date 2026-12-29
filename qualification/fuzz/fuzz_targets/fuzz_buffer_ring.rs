@@ -28,6 +28,15 @@ struct SlotModel {
     cursor: u32,
     done: bool,
     active_leases: u32,
+    base_ptr: Option<usize>,
+}
+
+struct ActiveLease<'a> {
+    bid: usize,
+    ptr_start: usize,
+    ptr_end: usize,
+    canary: u8,
+    lease: BufferLease<'a>,
 }
 
 fn cqe_flags(bid: u16, has_buffer: bool, buf_more: bool, extra_more: bool) -> u32 {
@@ -54,16 +63,7 @@ fuzz_target!(|input: &[u8]| {
         return;
     };
 
-    // Exercise invalid dimension validation before setting up a real kernel group.
     let bad_entries = cursor.next_u16_or(3);
-    if !bad_entries.is_power_of_two() || bad_entries > 32768 {
-        // SAFETY: Null pointer is rejected before dereference; exercises error path.
-        assert!(
-            unsafe { BufferRing::new(std::ptr::null_mut(), bad_entries, 64, BufferGroupId(1)) }
-                .is_err()
-        );
-    }
-
     let entries: u16 = 1u16 << (cfg & 3); // 1, 2, 4, or 8 slots
     let buffer_len: usize = usize::from(cursor.next_u8().unwrap_or(31) % 64) + 16; // 16..=79
     let incremental = (cfg & 4) != 0;
@@ -72,14 +72,26 @@ fuzz_target!(|input: &[u8]| {
     FUZZ_RING.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            let Ok(ring) = IoUring::new(2) else {
-                return;
-            };
-            *slot = Some(ring);
+            match IoUring::new(2) {
+                Ok(ring) => *slot = Some(ring),
+                Err(err) => panic!("fuzz_buffer_ring: IoUring::new(2) failed: {err}"),
+            }
         }
-        let Some(ring) = slot.as_mut() else {
-            return;
+        let ring = match slot.as_mut() {
+            Some(r) => r,
+            None => panic!("fuzz_buffer_ring: thread-local IoUring missing"),
         };
+
+        // Exercise dimension validation with a valid non-null ring pointer so validation actually
+        // reaches power-of-two/cap and zero-length checks rather than stopping at null-pointer.
+        if !bad_entries.is_power_of_two() || bad_entries > 32768 {
+            // SAFETY: `ring` is a live thread-confined ring; invalid dimensions fail before
+            // registering anything with the kernel.
+            assert!(unsafe { BufferRing::new(ring, bad_entries, 64, group_id) }.is_err());
+        }
+        // SAFETY: `ring` is live; zero buffer length is rejected before registration.
+        assert!(unsafe { BufferRing::new(ring, 2, 0, group_id) }.is_err());
+
         let group_res = if incremental {
             // SAFETY: `ring` stays alive and pinned to this thread until `group` drops below;
             // no kernel SQE ever references `group_id`.
@@ -98,10 +110,10 @@ fuzz_target!(|input: &[u8]| {
         };
 
         let mut slots = vec![SlotModel::default(); usize::from(entries)];
-        let mut leases: Vec<(usize, usize, usize, BufferLease<'_>)> = Vec::new();
+        let mut leases: Vec<ActiveLease<'_>> = Vec::new();
         let mut expected_returned: u64 = 0;
 
-        for _ in 0..MAX_STEPS {
+        for step in 0..MAX_STEPS {
             let Some(action) = cursor.next_u8() else {
                 break;
             };
@@ -123,9 +135,9 @@ fuzz_target!(|input: &[u8]| {
                     let raw_len = cursor.next_i32_or(0);
                     let result = match flag_bits & 0x18 {
                         0x00 => (raw_len.unsigned_abs() % (buffer_len as u32 + 4)) as i32,
-                        0x08 => 0, // 0-byte segment / EOF boundary
+                        0x08 => 0, // 0-byte segment / EOF
                         0x10 => -(i32::from((raw_len & 0x3f).abs().max(1))), // negative errno CQE
-                        _ => (buffer_len as i32).saturating_add(1), // oversized payload boundary
+                        _ => (buffer_len as i32).saturating_add(1), // oversized payload
                     };
                     let flags = cqe_flags(bid, has_buffer, buf_more, extra_more);
 
@@ -173,24 +185,52 @@ fuzz_target!(|input: &[u8]| {
                             };
                             assert_eq!(lease.buffer_id().raw(), bid);
                             assert_eq!(lease.len(), result as usize);
-                            // Verify disjointness against every active lease on the same buffer.
-                            let start = offset as usize;
-                            let end = start + lease.len();
-                            for (other_bid, other_start, other_end, _) in &leases {
-                                if *other_bid == usize::from(bid)
-                                    && start < end
-                                    && *other_start < *other_end
-                                {
+
+                            // Verify ACTUAL lease pointer address and offset against slot base
+                            // pointer and against every live lease's real memory interval.
+                            let ptr_start = lease.as_ptr() as usize;
+                            let ptr_end = ptr_start + lease.len();
+                            if offset == 0 {
+                                if let Some(known_base) = model.base_ptr {
+                                    assert_eq!(
+                                        ptr_start, known_base,
+                                        "offset-0 lease base pointer drifted for bid {bid}"
+                                    );
+                                } else {
+                                    model.base_ptr = Some(ptr_start);
+                                }
+                            } else if let Some(known_base) = model.base_ptr {
+                                assert_eq!(
+                                    ptr_start,
+                                    known_base + offset as usize,
+                                    "incremental lease pointer did not advance by cursor offset"
+                                );
+                            }
+                            for other in &leases {
+                                if ptr_start < ptr_end && other.ptr_start < other.ptr_end {
                                     assert!(
-                                        end <= *other_start || *other_end <= start,
-                                        "overlapping incremental buffer leases"
+                                        ptr_end <= other.ptr_start || other.ptr_end <= ptr_start,
+                                        "overlapping buffer lease addresses: \
+                                         [{ptr_start:#x}..{ptr_end:#x}) vs [{:#x}..{:#x})",
+                                        other.ptr_start,
+                                        other.ptr_end
                                     );
                                 }
                             }
+
+                            let canary = ((step as u8).wrapping_mul(37)).wrapping_add(1);
                             if !lease.is_empty() {
-                                let tag = action;
-                                lease.as_mut_slice()[0] = tag;
-                                assert_eq!(lease.as_slice()[0], tag);
+                                lease.as_mut_slice().fill(canary);
+                                assert!(lease.as_slice().iter().all(|&b| b == canary));
+                            }
+                            // Verify writing into the new lease did not corrupt any existing lease.
+                            for other in &leases {
+                                if !other.lease.is_empty() {
+                                    assert!(
+                                        other.lease.as_slice().iter().all(|&b| b == other.canary),
+                                        "new lease aliased and overwrote an active lease"
+                                    );
+                                }
                             }
                             model.leased = true;
                             model.active_leases += 1;
@@ -200,7 +240,13 @@ fuzz_target!(|input: &[u8]| {
                             } else {
                                 model.done = true;
                             }
-                            leases.push((usize::from(bid), start, end, lease));
+                            leases.push(ActiveLease {
+                                bid: usize::from(bid),
+                                ptr_start,
+                                ptr_end,
+                                canary,
+                                lease,
+                            });
                         }
                     }
                 }
@@ -208,8 +254,15 @@ fuzz_target!(|input: &[u8]| {
                 3 => {
                     if !leases.is_empty() {
                         let idx = usize::from(cursor.next_u8().unwrap_or(0)) % leases.len();
-                        let (bid, _, _, lease) = leases.swap_remove(idx);
-                        drop(lease);
+                        let active = leases.swap_remove(idx);
+                        if !active.lease.is_empty() {
+                            assert!(
+                                active.lease.as_slice().iter().all(|&b| b == active.canary),
+                                "active lease bytes mutated before release"
+                            );
+                        }
+                        let bid = active.bid;
+                        drop(active.lease);
                         let model = &mut slots[bid];
                         model.active_leases -= 1;
                         if model.active_leases == 0 && model.done {
@@ -260,7 +313,11 @@ fuzz_target!(|input: &[u8]| {
                             for item in out.into_iter().take(count).flatten() {
                                 let id = usize::from(item.buffer_id().raw());
                                 drop(item);
-                                slots[id] = SlotModel::default();
+                                let saved_base = slots[id].base_ptr;
+                                slots[id] = SlotModel {
+                                    base_ptr: saved_base,
+                                    ..SlotModel::default()
+                                };
                                 expected_returned = expected_returned.wrapping_add(1);
                             }
                         }

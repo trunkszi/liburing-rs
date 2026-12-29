@@ -158,7 +158,17 @@ def test_fault_injection_checks_all_points(context, tmp_path, monkeypatch):
             seen_calls.append((op, idx, env.get("QUAL_INJECT_ERRNO"), preload))
             hits = 0 if (op, idx) == drop_hit_on else 1
             Path(env["QUAL_INJECT_HIT_FILE"]).write_text(f"hits={hits}\n")
-        return cmd_result(stdout=json.dumps({"cycles": 4, "leaks": []}) + "\n")
+        return cmd_result(
+            stdout=json.dumps(
+                {
+                    "cycles_completed": 4,
+                    "errors_observed": 0,
+                    "nops_completed": 8,
+                    "leaks": [],
+                }
+            )
+            + "\n"
+        )
 
     monkeypatch.setattr(ledger.RunContext, "run", fake_run)
     row = run_stress._run_fault_injection(
@@ -170,6 +180,24 @@ def test_fault_injection_checks_all_points(context, tmp_path, monkeypatch):
     assert row["metrics"]["points_total"] == 48
     assert row["metrics"]["points_passed"] == 45
     assert "mmap@3" in row["metrics"]["reason"]
+
+
+def test_fault_baseline_rejects_bad_summary(context, tmp_path, monkeypatch):
+    bad_summaries = [
+        {"cycles_completed": 4, "errors_observed": 1, "nops_completed": 8, "leaks": []},
+        {"cycles_completed": 4, "errors_observed": 0, "nops_completed": 6, "leaks": []},
+        {"cycles_completed": 4, "errors_observed": 0, "nops_completed": 8, "leaks": ["fd"]},
+    ]
+    for summary in bad_summaries:
+        monkeypatch.setattr(
+            ledger.RunContext,
+            "run",
+            lambda self, *args, _s=summary, **kwargs: cmd_result(stdout=json.dumps(_s) + "\n"),
+        )
+        row = run_stress._run_fault_injection(
+            context, tmp_path / "fault_inject_probe", tmp_path / "libqual_interposer.so"
+        )
+        assert row["status"] == "FAIL"
 
 
 # --- fuzz runner tests ------------------------------------------------------------------------
@@ -305,3 +333,100 @@ def test_fuzz_runner_reconciles_with_ledger(context, monkeypatch):
     monkeypatch.setattr(run_fuzz, "_run_fuzz_targets", lambda *_: fuzz_row)
     rows = run_fuzz.run_suite(context)
     assert ledger.reconcile(rows, context.matrix["fuzz"], "quick", True) == []
+
+
+def test_abi_runner_fails_on_mismatched_oracles(context, tmp_path, monkeypatch):
+    c_abi = valid_abi_report()
+    rs_mismatch = copy.deepcopy(c_abi)
+    rs_mismatch["constants"]["IORING_SETUP_SQ_REWIND"] += 1
+    rs_corrupt = copy.deepcopy(c_abi)
+    rs_corrupt["structs"]["io_uring_sqe"]["fields"]["user_data"] += 4
+
+    monkeypatch.setattr(
+        prepare_host,
+        "kernel_uapi",
+        lambda: {"available": True, "path": "/usr/lib/fake-uapi", "detail": "ok"},
+    )
+    monkeypatch.setattr(run_fuzz.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def fake_run(self, command, label, timeout_s, env=None, preload=None, cwd=None):
+        del self, command, timeout_s, env, preload, cwd
+        if label == "fuzz/run_abi_oracle_c":
+            return cmd_result(stdout=json.dumps(c_abi))
+        if label == "fuzz/run_uapi_oracle_rs":
+            return cmd_result(stdout=json.dumps(rs_mismatch))
+        if label == "fuzz/run_uapi_oracle_rs_corrupt":
+            return cmd_result(stdout=json.dumps(rs_corrupt))
+        return cmd_result()
+
+    monkeypatch.setattr(ledger.RunContext, "run", fake_run)
+    abi_row, neg_row = run_fuzz._run_abi_cases(
+        context, tmp_path / "target", {"TMPDIR": str(tmp_path)}
+    )
+    assert abi_row["status"] == "FAIL"
+    assert "IORING_SETUP_SQ_REWIND" in abi_row["metrics"]["reason"]
+    assert neg_row["status"] == "NEG_CAUGHT"
+
+
+def test_abi_runner_rejects_uncaught_corrupt(context, tmp_path, monkeypatch):
+    c_abi = valid_abi_report()
+    rs_ok = copy.deepcopy(c_abi)
+
+    monkeypatch.setattr(
+        prepare_host,
+        "kernel_uapi",
+        lambda: {"available": True, "path": "/usr/lib/fake-uapi", "detail": "ok"},
+    )
+    monkeypatch.setattr(run_fuzz.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    # When `--corrupt-offset` produces an uncorrupted table, the negative control MUST FAIL.
+    def fake_run_uncaught(self, command, label, timeout_s, env=None, preload=None, cwd=None):
+        del self, command, timeout_s, env, preload, cwd
+        if label in (
+            "fuzz/run_abi_oracle_c",
+            "fuzz/run_uapi_oracle_rs",
+            "fuzz/run_uapi_oracle_rs_corrupt",
+        ):
+            return cmd_result(stdout=json.dumps(rs_ok))
+        return cmd_result()
+
+    monkeypatch.setattr(ledger.RunContext, "run", fake_run_uncaught)
+    abi_row, neg_row = run_fuzz._run_abi_cases(
+        context, tmp_path / "target", {"TMPDIR": str(tmp_path)}
+    )
+    assert abi_row["status"] == "PASS"
+    assert neg_row["status"] == "FAIL"
+    assert "failed to catch" in neg_row["metrics"]["reason"]
+
+
+def test_fuzz_runner_fails_on_target_error(context, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        prepare_host,
+        "_tool",
+        lambda cmd: {"available": True, "detail": "cargo-fuzz 0.13"},
+    )
+    build_env = {
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        "CARGO_BUILD_JOBS": "4",
+        "TMPDIR": str(tmp_path),
+    }
+
+    for bad_result in (
+        cmd_result(returncode=0, stderr="Done 100 runs in 0 second(s)\n"),
+        cmd_result(returncode=77, stderr="Done 20000 runs in 1 second(s)\n"),
+        cmd_result(returncode=-9, timed_out=True, stderr="Done 20000 runs in 1 second(s)\n"),
+    ):
+        def fake_run(self, command, label, timeout_s, env=None, preload=None, cwd=None):
+            del self, command, timeout_s, env, preload, cwd
+            if label == "fuzz/cargo_metadata":
+                return cmd_result(stdout="{}")
+            if label == "fuzz/fuzz_slab_stateful":
+                return bad_result
+            return cmd_result(stderr="Done 20000 runs in 0 second(s)\n")
+
+        monkeypatch.setattr(ledger.RunContext, "run", fake_run)
+        row = run_fuzz._run_fuzz_targets(context, build_env)
+        assert row["status"] == "FAIL"
+        assert row["metrics"]["targets_total"] == 4
+        assert row["metrics"]["targets_passed"] == 3
+        assert "fuzz_slab_stateful" in row["metrics"]["reason"]

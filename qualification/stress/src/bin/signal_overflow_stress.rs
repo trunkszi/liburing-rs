@@ -14,6 +14,7 @@ use liburing::{
     Completion, OperationId, OperationPayload, Proactor, ProactorConfig, ProactorMode,
     SubmissionContext, SubsystemId, UringError,
     backend::{
+        IoUring,
         ring::{
             NativeRing,
             geometry::{Cqe16, Sqe64},
@@ -443,6 +444,192 @@ fn run_registered_fd_only_pass(entries: u32) -> StressResult<(u64, u64)> {
     Ok((overflow_seen, completed))
 }
 
+/// Verifies `Submitter::submit_and_wait(0)` flushes `IORING_SQ_CQ_OVERFLOW` with `want=0`
+/// and zero pending SQEs in both EventDriven+TASKRUN and SQPOLL modes under SIGUSR1 storms.
+fn run_submitter_overflow_pass(entries: u32, sq_cpu: u32) -> StressResult<(u64, u64)> {
+    let mut flushes = 0u64;
+    let mut completed_total = 0u64;
+
+    // Sub-pass A: EventDriven + COOP_TASKRUN + TASKRUN_FLAG.
+    {
+        let mut ring = IoUring::builder()
+            .setup_cqsize(entries)
+            .setup_coop_taskrun()
+            .setup_taskrun_flag()
+            .build(entries)
+            .map_err(|e| err_ctx("submitter overflow event ring", e))?;
+        let mut oracle = SequenceOracle::default();
+
+        for batch in 0..2u64 {
+            {
+                let mut sq = ring.submission();
+                for i in 0..u64::from(entries) {
+                    let uid = batch * u64::from(entries) + i;
+                    // SAFETY: Operand-free NOP entry copied into exclusive SQ storage.
+                    unsafe {
+                        sq.push(&RawSqe {
+                            user_data: uid,
+                            ..Default::default()
+                        })
+                        .map_err(|e| err_ctx("submitter event push", e))?;
+                    }
+                }
+            }
+            retry_eintr(|| ring.submitter().submit_and_wait(0))
+                .map_err(|e| err_ctx("submitter event submit", e))?;
+        }
+        if !ring.submission().cq_overflow() {
+            return Err("submitter event pass did not trigger IORING_SQ_CQ_OVERFLOW".to_owned());
+        }
+        {
+            let mut cq = ring.completion();
+            for cqe in &mut cq {
+                if cqe.result() != 0 {
+                    return Err(format!("submitter event NOP failed: {}", cqe.result()));
+                }
+                oracle
+                    .accept(cqe.user_data())
+                    .map_err(|e| err_ctx("submitter event seq 1", e))?;
+                completed_total += 1;
+            }
+        }
+        if !ring.completion().is_empty() {
+            return Err("submitter event CQ not empty before overflow flush".to_owned());
+        }
+        // Flush overflowed completions via Submitter::submit(None, 0) with 0 pending SQEs.
+        retry_eintr(|| ring.submitter().submit_and_wait(0))
+            .map_err(|e| err_ctx("submitter event overflow flush", e))?;
+        {
+            let mut cq = ring.completion();
+            let flushed = cq.len();
+            if flushed != entries as usize {
+                return Err(format!(
+                    "Submitter::submit_and_wait(0) failed to flush event CQ_OVERFLOW: expected \
+                     {entries} CQEs, got {flushed}"
+                ));
+            }
+            for cqe in &mut cq {
+                if cqe.result() != 0 {
+                    return Err(format!(
+                        "submitter event overflow NOP failed: {}",
+                        cqe.result()
+                    ));
+                }
+                oracle
+                    .accept(cqe.user_data())
+                    .map_err(|e| err_ctx("submitter event seq 2", e))?;
+                completed_total += 1;
+            }
+        }
+        flushes += 1;
+    }
+
+    // Sub-pass B: SQPOLL mode where Submitter::submit must NOT early-return when CQ_OVERFLOW is
+    // set.
+    {
+        let mut ring = IoUring::builder()
+            .setup_cqsize(entries)
+            .setup_sqpoll(1)
+            .setup_sqpoll_cpu(sq_cpu)
+            .build(entries)
+            .map_err(|e| err_ctx("submitter overflow sqpoll ring", e))?;
+        let mut oracle = SequenceOracle::default();
+
+        // Batch 1: fill CQ ring to capacity.
+        {
+            let mut sq = ring.submission();
+            for i in 0..u64::from(entries) {
+                // SAFETY: Operand-free NOP entry copied into exclusive SQ storage.
+                unsafe {
+                    sq.push(&RawSqe {
+                        user_data: i,
+                        ..Default::default()
+                    })
+                    .map_err(|e| err_ctx("submitter sqpoll push 1", e))?;
+                }
+            }
+        }
+        retry_eintr(|| ring.submitter().submit_and_wait(0))
+            .map_err(|e| err_ctx("submitter sqpoll wake 1", e))?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ring.completion().len() < entries as usize || !ring.submission().is_empty() {
+            if Instant::now() >= deadline {
+                return Err("submitter sqpoll timed out filling CQ".to_owned());
+            }
+            core::hint::spin_loop();
+        }
+
+        // Batch 2: overflow CQ ring without draining batch 1.
+        {
+            let mut sq = ring.submission();
+            for i in 0..u64::from(entries) {
+                // SAFETY: Operand-free NOP entry copied into exclusive SQ storage.
+                unsafe {
+                    sq.push(&RawSqe {
+                        user_data: u64::from(entries) + i,
+                        ..Default::default()
+                    })
+                    .map_err(|e| err_ctx("submitter sqpoll push 2", e))?;
+                }
+            }
+        }
+        retry_eintr(|| ring.submitter().submit_and_wait(0))
+            .map_err(|e| err_ctx("submitter sqpoll wake 2", e))?;
+        let ov_deadline = Instant::now() + Duration::from_secs(3);
+        while !ring.submission().cq_overflow() || !ring.submission().is_empty() {
+            if Instant::now() >= ov_deadline {
+                return Err("submitter sqpoll did not trigger IORING_SQ_CQ_OVERFLOW".to_owned());
+            }
+            core::hint::spin_loop();
+        }
+
+        // Drain in-ring CQEs so CQ is empty while overflow queue still holds batch 2.
+        {
+            let mut cq = ring.completion();
+            for cqe in &mut cq {
+                if cqe.result() != 0 {
+                    return Err(format!("submitter sqpoll NOP failed: {}", cqe.result()));
+                }
+                oracle
+                    .accept(cqe.user_data())
+                    .map_err(|e| err_ctx("submitter sqpoll seq 1", e))?;
+                completed_total += 1;
+            }
+        }
+        if !ring.completion().is_empty() {
+            return Err("submitter sqpoll CQ not empty before overflow flush".to_owned());
+        }
+        // Flush overflow via Submitter::submit_and_wait(0) with 0 pending SQEs.
+        retry_eintr(|| ring.submitter().submit_and_wait(0))
+            .map_err(|e| err_ctx("submitter sqpoll overflow flush", e))?;
+        {
+            let mut cq = ring.completion();
+            let flushed = cq.len();
+            if flushed != entries as usize {
+                return Err(format!(
+                    "Submitter::submit_and_wait(0) failed to flush sqpoll CQ_OVERFLOW: expected \
+                     {entries} CQEs, got {flushed}"
+                ));
+            }
+            for cqe in &mut cq {
+                if cqe.result() != 0 {
+                    return Err(format!(
+                        "submitter sqpoll overflow NOP failed: {}",
+                        cqe.result()
+                    ));
+                }
+                oracle
+                    .accept(cqe.user_data())
+                    .map_err(|e| err_ctx("submitter sqpoll seq 2", e))?;
+                completed_total += 1;
+            }
+        }
+        flushes += 1;
+    }
+
+    Ok((flushes, completed_total))
+}
+
 fn run_stress(args: &Args) -> StressResult<Map<String, Value>> {
     let (_, sq_cpu) = pin_owner_and_sq_cpu()?;
     let _timer = SignalTimerGuard::start(args.signal_hz)?;
@@ -450,24 +637,32 @@ fn run_stress(args: &Args) -> StressResult<Map<String, Value>> {
     let started = Instant::now();
     let target_dur = Duration::from_secs(args.duration_s.max(1));
     let mut iterations = 0u64;
-    let mut cq_overflow_flushes = 0u64;
+    let mut event_overflows = 0u64;
+    let mut sqpoll_overflows = 0u64;
+    let mut registered_overflows = 0u64;
+    let mut submitter_overflow_flushes = 0u64;
     let mut frames_verified = 0u64;
     let mut sqpoll_ops = 0u64;
     let mut registered_only_ops = 0u64;
+    let mut submitter_ops = 0u64;
 
     loop {
         for &entries in &args.ring_entries {
             let (ev_ov, frames) = run_event_taskrun_overflow_pass(entries, 16)?;
-            cq_overflow_flushes += ev_ov;
+            event_overflows += ev_ov;
             frames_verified += frames;
 
             let (sq_ov, sq_n) = run_sqpoll_overflow_pass(entries, sq_cpu as u32)?;
-            cq_overflow_flushes += sq_ov;
+            sqpoll_overflows += sq_ov;
             sqpoll_ops += sq_n;
 
             let (reg_ov, reg_n) = run_registered_fd_only_pass(entries)?;
-            cq_overflow_flushes += reg_ov;
+            registered_overflows += reg_ov;
             registered_only_ops += reg_n;
+
+            let (sub_ov, sub_n) = run_submitter_overflow_pass(entries, sq_cpu as u32)?;
+            submitter_overflow_flushes += sub_ov;
+            submitter_ops += sub_n;
 
             iterations += 1;
         }
@@ -481,18 +676,39 @@ fn run_stress(args: &Args) -> StressResult<Map<String, Value>> {
     if signals_received == 0 {
         return Err("no SIGUSR1 signals were observed during stress window".to_owned());
     }
-    if cq_overflow_flushes == 0 {
-        return Err("no CQ overflow events were observed during stress window".to_owned());
+    if event_overflows == 0
+        || sqpoll_overflows == 0
+        || registered_overflows == 0
+        || submitter_overflow_flushes == 0
+    {
+        return Err(format!(
+            "missing CQ overflow coverage across segments: event={event_overflows} \
+             sqpoll={sqpoll_overflows} registered={registered_overflows} \
+             submitter={submitter_overflow_flushes}"
+        ));
     }
 
+    let cq_overflow_flushes =
+        event_overflows + sqpoll_overflows + registered_overflows + submitter_overflow_flushes;
     let mut metrics = Map::new();
     metrics.insert("ring_entries".to_owned(), json!(args.ring_entries));
     metrics.insert("signal_hz".to_owned(), json!(args.signal_hz));
     metrics.insert("signals_received".to_owned(), json!(signals_received));
     metrics.insert("cq_overflow_flushes".to_owned(), json!(cq_overflow_flushes));
+    metrics.insert("event_overflows".to_owned(), json!(event_overflows));
+    metrics.insert("sqpoll_overflows".to_owned(), json!(sqpoll_overflows));
+    metrics.insert(
+        "registered_overflows".to_owned(),
+        json!(registered_overflows),
+    );
+    metrics.insert(
+        "submitter_overflow_flushes".to_owned(),
+        json!(submitter_overflow_flushes),
+    );
     metrics.insert("frames_verified".to_owned(), json!(frames_verified));
     metrics.insert("sqpoll_ops".to_owned(), json!(sqpoll_ops));
     metrics.insert("registered_only_ops".to_owned(), json!(registered_only_ops));
+    metrics.insert("submitter_ops".to_owned(), json!(submitter_ops));
     metrics.insert("iterations".to_owned(), json!(iterations));
     metrics.insert("dropped_frames".to_owned(), json!(0));
     metrics.insert("deadlocks".to_owned(), json!(0));

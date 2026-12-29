@@ -1,11 +1,11 @@
 """Kernel stress suite: ring modes, signals, and seccomp syscall fault injection."""
-from collections.abc import Mapping
 import errno
 import json
 import os
-from pathlib import Path
 import re
 import shutil
+from collections.abc import Mapping
+from pathlib import Path
 
 import ledger
 
@@ -101,7 +101,7 @@ def _collect_probe_row(
 ) -> dict:
     if not outcome_path.is_file() or not outcome_path.read_text().strip():
         reason = (
-            f"probe timed out without writing outcome"
+            "probe timed out without writing outcome"
             if result.timed_out
             else f"probe exited with {result.returncode} without writing outcome"
         )
@@ -176,22 +176,44 @@ def _run_fault_injection(
     hit_dir = ctx.out_dir / "stress_fault_hits"
     hit_dir.mkdir(parents=True, exist_ok=True)
 
-    # Baseline clean run without preload confirms the workload has zero inherent leaks.
+    # Baseline clean run without preload confirms zero inherent errors, leaks, or dropped NOPs.
     base_res = ctx.run(
         [probe_bin, "--cycles", str(max_call_index)],
         "stress/fault_baseline",
         per_point_timeout,
     )
+    base_reason: str | None = None
     if base_res.timed_out or base_res.returncode != 0:
+        base_reason = (
+            f"baseline fault probe failed without injection "
+            f"(rc={base_res.returncode}, timed_out={base_res.timed_out})"
+        )
+    else:
+        try:
+            base_summary = json.loads(base_res.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError) as err:
+            base_reason = f"baseline fault probe emitted invalid summary JSON: {err}"
+        else:
+            expected_nops = max_call_index * 2
+            if not isinstance(base_summary, dict):
+                base_reason = "baseline fault probe summary is not an object"
+            elif base_summary.get("errors_observed") != 0:
+                base_reason = (
+                    f"baseline fault probe observed errors without injection: "
+                    f"{base_summary.get('errors_observed')!r}"
+                )
+            elif base_summary.get("nops_completed") != expected_nops:
+                base_reason = (
+                    f"baseline fault probe completed {base_summary.get('nops_completed')!r} NOPs "
+                    f"(expected {expected_nops})"
+                )
+            elif base_summary.get("leaks"):
+                base_reason = f"baseline fault probe leaked resources: {base_summary.get('leaks')!r}"
+    if base_reason is not None:
         return ctx.row(
             "stress_fault_inject_setup_register",
             "FAIL",
-            {
-                "reason": (
-                    f"baseline fault probe failed without injection "
-                    f"(rc={base_res.returncode}, timed_out={base_res.timed_out})"
-                )
-            },
+            {"reason": base_reason},
             base_res,
         )
 

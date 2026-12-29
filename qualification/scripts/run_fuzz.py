@@ -1,10 +1,10 @@
 """UAPI layout comparison and stateful fuzzing suite."""
-from collections.abc import Mapping
 import json
 import os
-from pathlib import Path
 import re
 import shutil
+from collections.abc import Mapping
+from pathlib import Path
 
 import ledger
 import prepare_host
