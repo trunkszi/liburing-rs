@@ -5,11 +5,13 @@ use std::{
     rc::Rc,
 };
 
+use uarch::prelude::{cold_sink, hot_inline};
+
 use crate::{
     BufferGroupId, Completion, OperationId, Proactor, Result, SubmissionContext, SubsystemId,
     UringError, backend,
     buffer_ring::BufferLease,
-    operation_slab::{OperationKey, OperationKind, OperationSlab, OperationState},
+    operation_slab::{OperationKey, SLOT_MASK},
     ops::net,
 };
 
@@ -126,6 +128,7 @@ struct SocketRecord {
     active: usize,
     head_op: Option<OperationKey>,
     closed_completion: Option<Completion>,
+    pending_release: Option<OperationId>,
     receive: Option<OperationId>,
     phase: SocketSlotPhase,
 }
@@ -141,7 +144,8 @@ pub struct CompletionSocketIo {
     config: SocketIoConfig,
     sockets: Box<[SocketSlot]>,
     free: Vec<usize>,
-    operations: OperationSlab<SocketOperation>,
+    operations: Box<[Option<SocketOperation>]>,
+    active_operations: usize,
 }
 
 impl CompletionSocketIo {
@@ -173,7 +177,10 @@ impl CompletionSocketIo {
                 "socket DMA budgets must fit kernel buffer limits",
             ));
         }
-        let operations = OperationSlab::new(config.operations)?;
+        if config.operations == 0 || config.operations > SLOT_MASK as usize {
+            return Err(socket_error("invalid socket operation capacity"));
+        }
+        let operations = (0..proactor.operation_capacity()).map(|_| None).collect();
         proactor.configure_socket_buffers(
             config.send_buffers,
             config.receive_group,
@@ -191,6 +198,7 @@ impl CompletionSocketIo {
                 .collect(),
             free: (0..config.sockets).rev().collect(),
             operations,
+            active_operations: 0,
         })
     }
     /// Transfers a connected TCP or Unix descriptor to a generation-checked slot.
@@ -206,6 +214,7 @@ impl CompletionSocketIo {
             active: 0,
             head_op: None,
             closed_completion: None,
+            pending_release: None,
             receive: None,
             phase: SocketSlotPhase::Active,
         });
@@ -242,28 +251,15 @@ impl CompletionSocketIo {
         mode: ReceiveMode,
     ) -> Result<OperationId> {
         self.check_owner(context.owner_id())?;
-        let record = Self::record_mut(&mut self.sockets, socket)?;
+        let record = self.record(socket)?;
         if record.phase != SocketSlotPhase::Active || record.receive.is_some() {
             return Err(socket_error("socket is closing or already receiving"));
         }
-        let fd = Rc::clone(&record.fd);
-        let kind = if mode == ReceiveMode::Multishot {
-            OperationKind::Multishot
-        } else {
-            OperationKind::Single
-        };
-        let key = self.operations.insert_with(kind, |key| SocketOperation {
-            key,
-            socket,
-            kind: SocketOperationKind::Receive,
-            prev_op: None,
-            next_op: None,
-        })?;
-        let id = OperationId::pack(self.config.subsystem, key.payload());
+        let fd = self.submission_fd(context, record)?;
         let group = self.config.receive_group;
         let length = self.config.buffer_len;
         let raw_fd = fd.as_raw_fd();
-        let prepared = context.prepare_owned_sqe_with(id, fd, None, |sqe| {
+        let key = context.prepare_keyed_owned_sqe_with(self.config.subsystem, fd, None, |sqe| {
             // SAFETY: Proactor owns the registered group and retains the socket
             // until this receive's final CQE. Selected leases control reuse.
             unsafe {
@@ -275,14 +271,8 @@ impl CompletionSocketIo {
                     (*sqe).flags |= backend::IOSQE_BUFFER_SELECT as u8;
                 }
             }
-        });
-        if let Err(error) = prepared {
-            self.rollback(key)?;
-            return Err(error);
-        }
-        record.receive = Some(id);
-        self.link_op(key, socket)?;
-        Ok(id)
+        })?;
+        self.link_op(key, socket, SocketOperationKind::Receive)
     }
     /// Copies one bounded payload into fixed memory and submits Send or SendZc.
     /// # Errors
@@ -316,36 +306,26 @@ impl CompletionSocketIo {
         zero_copy: bool,
     ) -> Result<OperationId> {
         self.check_owner(context.owner_id())?;
-        let record = Self::record_mut(&mut self.sockets, socket)?;
+        let record = self.record(socket)?;
         if record.phase != SocketSlotPhase::Active {
             return Err(socket_error("socket is closing"));
         }
         if bytes.len() > self.config.buffer_len {
             return Err(socket_error("send exceeds fixed buffer length"));
         }
-        let fd = Rc::clone(&record.fd);
+        let fd = self.submission_fd(context, record)?;
         // SAFETY: The handle is consumed by Proactor's tracked DMA metadata before
         // this method returns, or released before any SQE is published on error.
         let mut buffer = unsafe { context.fixed_buffers() }?.checkout()?;
         buffer.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
         let pointer = buffer.as_ptr();
         let index = buffer.id();
-        let kind = if zero_copy {
-            OperationKind::ZeroCopy
-        } else {
-            OperationKind::Single
-        };
-        let key = self.operations.insert_with(kind, |key| SocketOperation {
-            key,
-            socket,
-            kind: SocketOperationKind::Send { zero_copy },
-            prev_op: None,
-            next_op: None,
-        })?;
-        let id = OperationId::pack(self.config.subsystem, key.payload());
         let raw_fd = fd.as_raw_fd();
-        let prepared =
-            context.prepare_owned_sqe_with(id, fd, Some(buffer.into_in_flight()), |sqe| {
+        let key = context.prepare_keyed_owned_sqe_with(
+            self.config.subsystem,
+            fd,
+            Some(buffer.into_in_flight()),
+            |sqe| {
                 // SAFETY: Proactor retains the descriptor and exact registered DMA
                 // token until final send completion and any required ZC notification.
                 unsafe {
@@ -363,157 +343,9 @@ impl CompletionSocketIo {
                         net::prep_send_fixed(sqe, raw_fd, pointer, bytes.len(), libc::MSG_NOSIGNAL);
                     }
                 }
-            });
-        if let Err(error) = prepared {
-            self.rollback(key)?;
-            return Err(error);
-        }
-        self.link_op(key, socket)?;
-        Ok(id)
-    }
-    /// Handles an already-completed kernel receive/send and hands over leases.
-    /// Drop receive leases before rearming. If operation delivery fails on a closing
-    /// socket, retry the same completion to deliver only its pending Closed event.
-    /// # Errors
-    /// Returns invalid CQE, lease, operation-state, or callback errors.
-    /// # Panics
-    /// Propagates a callback panic after accounting for the current completion.
-    #[inline]
-    pub fn on_completion<F>(
-        &mut self,
-        completion: Completion,
-        context: &mut SubmissionContext<'_>,
-        mut deliver: F,
-    ) -> Result<()>
-    where
-        F: FnMut(SocketEvent<'_>) -> Result<()>,
-    {
-        self.check_owner(context.owner_id())?;
-        let key = OperationKey::from_payload(completion.operation_id.payload())?;
-        if self
-            .operations
-            .get(key)
-            .is_ok_and(|op| matches!(op.kind, SocketOperationKind::Receive))
-            && context.selected_buffer_group() != Some(self.config.receive_group)
-        {
-            return Err(socket_error(
-                "completion selected a different receive buffer group",
-            ));
-        }
-        if completion.operation_id.subsystem_id() != self.config.subsystem {
-            return Err(UringError::InvalidSubsystemId(
-                completion.operation_id.subsystem_id().raw(),
-            ));
-        }
-        if let Err(error) = context.claim_completion(completion) {
-            return self
-                .retry_closed(completion, &mut deliver)
-                .unwrap_or(Err(error));
-        }
-        let Ok(metadata) = self.operations.get(key) else {
-            return self
-                .retry_closed(completion, &mut deliver)
-                .unwrap_or(Ok(()));
-        };
-        let (socket, kind) = (metadata.socket, metadata.kind);
-        let terminal = self
-            .operations
-            .complete(key, completion.result, completion.flags)?;
-        if terminal {
-            let operation = self.operations.remove(key)?;
-            debug_assert_eq!(operation.key, key);
-            self.unlink_op(operation)?;
-            let record = Self::record_mut(&mut self.sockets, socket)?;
-            record.active = record.active.saturating_sub(1);
-            if matches!(kind, SocketOperationKind::Receive) {
-                record.receive = None;
-            }
-            if record.phase == SocketSlotPhase::DrainingInFlight && record.active == 0 {
-                record.phase = SocketSlotPhase::Closed;
-                record.closed_completion = Some(completion);
-            }
-        }
-        let closed = self.record(socket)?.phase == SocketSlotPhase::Closed;
-        if completion.flags & backend::IORING_CQE_F_NOTIF != 0 {
-            // Notification usage reports are not errno-bearing send results.
-        } else if completion.result < 0 {
-            if matches!(kind, SocketOperationKind::Receive)
-                && completion.flags & backend::IORING_CQE_F_BUFFER != 0
-            {
-                let pool = context.buffer_ring(self.config.receive_group)?;
-                // SAFETY: The one-shot context claim authenticates this actual
-                // selecting CQE. Negative results must return selected inventory.
-                match unsafe { pool.lease_from_cqe(completion.flags, completion.result) } {
-                    Err(UringError::Syscall {
-                        operation: "buffer ring",
-                        errno,
-                    }) if errno == completion.result.saturating_neg() => {}
-                    Err(error) => return Err(error),
-                    Ok(lease) => {
-                        drop(lease);
-                        return Err(socket_error("negative CQE unexpectedly yielded a payload"));
-                    }
-                }
-            }
-            match completion.result.saturating_neg() {
-                libc::ECANCELED => deliver(SocketEvent::Cancelled {
-                    socket,
-                    operation: completion.operation_id,
-                })?,
-                libc::ENOBUFS if matches!(kind, SocketOperationKind::Receive) => {
-                    deliver(SocketEvent::BufferUnavailable { socket })?
-                }
-                errno => deliver(SocketEvent::Error {
-                    socket,
-                    operation: completion.operation_id,
-                    errno,
-                })?,
-            }
-        } else {
-            match kind {
-                SocketOperationKind::Receive => {
-                    if completion.flags & backend::IORING_CQE_F_BUFFER != 0 {
-                        let pool = context.buffer_ring(self.config.receive_group)?;
-                        // SAFETY: This is the selecting receive's actual CQE;
-                        // the kernel has handed off its selected initialized bytes.
-                        let lease =
-                            unsafe { pool.lease_from_cqe(completion.flags, completion.result) }?;
-                        if completion.result > 0 {
-                            deliver(SocketEvent::Received {
-                                socket,
-                                operation: completion.operation_id,
-                                data: lease,
-                            })?;
-                        } else {
-                            drop(lease);
-                        }
-                    } else if completion.result > 0 {
-                        return Err(socket_error("receive CQE has no selected buffer"));
-                    }
-                    if completion.result == 0 {
-                        deliver(SocketEvent::ReadClosed { socket })?;
-                    }
-                }
-                SocketOperationKind::Send { .. } => {
-                    deliver(SocketEvent::Sent {
-                        socket,
-                        operation: completion.operation_id,
-                        bytes: completion.result as usize,
-                    })?;
-                }
-            }
-        }
-        if terminal && matches!(kind, SocketOperationKind::Send { zero_copy: true }) {
-            deliver(SocketEvent::SendReleased {
-                socket,
-                operation: completion.operation_id,
-            })?;
-        }
-        if closed {
-            self.retire_socket(socket)?;
-            deliver(SocketEvent::Closed { socket })?;
-        }
-        Ok(())
+            },
+        )?;
+        self.link_op(key, socket, SocketOperationKind::Send { zero_copy })
     }
     /// Requests cancellation and defers descriptor reuse through every final CQE.
     /// # Errors
@@ -523,7 +355,10 @@ impl CompletionSocketIo {
     #[inline]
     pub fn close(&mut self, proactor: &mut Proactor, socket: SocketId) -> Result<()> {
         self.check_owner(proactor.owner_id())?;
-        self.close_with(socket, |target| proactor.cancel(target))
+        self.close_with(socket, |target| {
+            let before = proactor.pending_cancel_count();
+            Ok(proactor.cancel_key(target)? && before != proactor.pending_cancel_count())
+        })
     }
     /// Cancels a socket directly from a statically dispatched sibling subsystem.
     /// # Errors
@@ -537,35 +372,40 @@ impl CompletionSocketIo {
         socket: SocketId,
     ) -> Result<()> {
         self.check_owner(context.owner_id())?;
-        self.close_with(socket, |target| context.cancel(target))
+        self.close_with(socket, |target| {
+            let before = *context.pending_cancels;
+            Ok(context.cancel_key(target)? && before != *context.pending_cancels)
+        })
     }
 
     #[inline]
     fn close_with(
         &mut self,
         socket: SocketId,
-        mut cancel: impl FnMut(OperationId) -> Result<bool>,
+        mut cancel: impl FnMut(OperationKey) -> Result<bool>,
     ) -> Result<()> {
         let record = Self::record_mut(&mut self.sockets, socket)?;
+        if record.closed_completion.is_some() {
+            return Ok(());
+        }
         if record.active == 0 {
             record.phase = SocketSlotPhase::Closed;
             return self.retire_socket(socket);
         }
         let mut cursor = record.head_op;
         while let Some(key) = cursor {
-            let operation = self.operations.get(key)?;
-            cursor = operation.next_op;
-            if self.operations.state(key)? == OperationState::InFlight {
-                let target = OperationId::pack(self.config.subsystem, key.payload());
-                if !cancel(target)? {
-                    return Err(UringError::InvalidPayload(target.raw()));
-                }
-                self.operations.mark_canceling(key)?;
-                Self::record_mut(&mut self.sockets, socket)?.phase =
-                    SocketSlotPhase::DrainingInFlight;
+            cursor = self.operations[key.slot()]
+                .as_ref()
+                .filter(|op| op.key == key)
+                .ok_or(UringError::InvalidPayload(key.payload().0))?
+                .next_op;
+            // A partial batch must stay closed to new work. Already harvested
+            // targets and outstanding notifications consume no cancel credit.
+            if cancel(key)? {
+                record.phase = SocketSlotPhase::DrainingInFlight;
             }
         }
-        Self::record_mut(&mut self.sockets, socket)?.phase = SocketSlotPhase::DrainingInFlight;
+        record.phase = SocketSlotPhase::DrainingInFlight;
         Ok(())
     }
     /// Counts retained socket descriptors.
@@ -587,7 +427,7 @@ impl CompletionSocketIo {
     /// Does not panic.
     #[inline]
     pub fn operation_count(&self) -> usize {
-        self.operations.len()
+        self.active_operations
     }
     #[inline]
     fn check_owner(&self, owner_id: u64) -> Result<()> {
@@ -598,7 +438,7 @@ impl CompletionSocketIo {
         }
         Ok(())
     }
-    #[cold]
+    #[cold_sink]
     fn retry_closed<F>(&mut self, completion: Completion, deliver: &mut F) -> Option<Result<()>>
     where
         F: FnMut(SocketEvent<'_>) -> Result<()>,
@@ -613,32 +453,85 @@ impl CompletionSocketIo {
             slot: index as u32,
             generation: slot.generation,
         };
-        Some(
-            self.retire_socket(socket)
-                .and_then(|()| deliver(SocketEvent::Closed { socket })),
-        )
+        Some(self.finish_close(socket, deliver))
     }
-    #[inline(always)]
-    fn link_op(&mut self, key: OperationKey, socket: SocketId) -> Result<()> {
+    fn finish_close(
+        &mut self,
+        socket: SocketId,
+        deliver: &mut impl FnMut(SocketEvent<'_>) -> Result<()>,
+    ) -> Result<()> {
         let record = Self::record_mut(&mut self.sockets, socket)?;
-        let head = record.head_op;
-        self.operations.get_mut(key)?.next_op = head;
-        if let Some(head) = head {
-            self.operations.get_mut(head)?.prev_op = Some(key);
+        if let Some(operation) = record.pending_release {
+            deliver(SocketEvent::SendReleased { socket, operation })?;
+            record.pending_release = None;
+        }
+        deliver(SocketEvent::Closed { socket })?;
+        self.retire_socket(socket)
+    }
+    #[hot_inline]
+    fn submission_fd(
+        &self,
+        context: &SubmissionContext<'_>,
+        record: &SocketRecord,
+    ) -> Result<Rc<OwnedFd>> {
+        // A terminal CQE can free its slab slot before the dispatcher forwards
+        // it here. Do not overwrite that generation's undelivered metadata.
+        if self.active_operations >= self.config.operations
+            || self
+                .operations
+                .get(context.operations.next_slot())
+                .is_some_and(Option::is_some)
+        {
+            return Err(UringError::SqRingFull);
+        }
+        Ok(Rc::clone(&record.fd))
+    }
+    #[hot_inline]
+    fn operation_mut(
+        operations: &mut [Option<SocketOperation>],
+        key: OperationKey,
+    ) -> Result<&mut SocketOperation> {
+        operations[key.slot()]
+            .as_mut()
+            .filter(|op| op.key == key)
+            .ok_or(UringError::InvalidPayload(key.payload().0))
+    }
+    #[hot_inline]
+    fn link_op(
+        &mut self,
+        key: OperationKey,
+        socket: SocketId,
+        kind: SocketOperationKind,
+    ) -> Result<OperationId> {
+        let record = Self::record_mut(&mut self.sockets, socket)?;
+        if let Some(head) = record.head_op {
+            Self::operation_mut(&mut self.operations, head)?.prev_op = Some(key);
+        }
+        let id = OperationId::pack(self.config.subsystem, key.payload());
+        self.operations[key.slot()] = Some(SocketOperation {
+            key,
+            socket,
+            kind,
+            prev_op: None,
+            next_op: record.head_op,
+        });
+        self.active_operations += 1;
+        if matches!(kind, SocketOperationKind::Receive) {
+            record.receive = Some(id);
         }
         record.head_op = Some(key);
         record.active += 1;
-        Ok(())
+        Ok(id)
     }
-    #[inline(always)]
+    #[hot_inline]
     fn unlink_op(&mut self, operation: SocketOperation) -> Result<()> {
         if let Some(prev) = operation.prev_op {
-            self.operations.get_mut(prev)?.next_op = operation.next_op;
+            Self::operation_mut(&mut self.operations, prev)?.next_op = operation.next_op;
         } else {
             Self::record_mut(&mut self.sockets, operation.socket)?.head_op = operation.next_op;
         }
         if let Some(next) = operation.next_op {
-            self.operations.get_mut(next)?.prev_op = operation.prev_op;
+            Self::operation_mut(&mut self.operations, next)?.prev_op = operation.prev_op;
         }
         Ok(())
     }
@@ -658,13 +551,6 @@ impl CompletionSocketIo {
             .and_then(|slot| slot.record.as_mut())
             .ok_or(UringError::InvalidPayload(id.raw()))
     }
-    #[cold]
-    #[inline(never)]
-    fn rollback(&mut self, key: OperationKey) -> Result<()> {
-        // SAFETY: The preparation returned an error before publishing this key.
-        let _removed = unsafe { self.operations.discard_unsubmitted(key) }?;
-        Ok(())
-    }
     #[inline]
     fn retire_socket(&mut self, id: SocketId) -> Result<()> {
         if self.record(id)?.active != 0 {
@@ -679,8 +565,7 @@ impl CompletionSocketIo {
         Ok(())
     }
 }
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn socket_error(message: &'static str) -> UringError {
     UringError::InvalidConfig(message)
 }
@@ -699,3 +584,5 @@ impl Drop for CompletionSocketIo {
 
 #[cfg(test)]
 mod tests;
+
+mod completion;

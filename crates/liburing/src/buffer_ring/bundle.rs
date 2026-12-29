@@ -34,7 +34,7 @@ impl BufferRing {
         let first = Self::buffer_id_from_flags(flags)
             .filter(|id| id.0 < self.entries)
             .ok_or_else(|| invalid("invalid bundle buffer ID"))?;
-        let position = self.progress[usize::from(first.0)].position.get();
+        let position = self.progress[usize::from(first.0)].cursor.get() as u16;
         let mut left = result as usize;
         let mut count = 0;
         loop {
@@ -47,7 +47,7 @@ impl BufferRing {
                 return Err(invalid("invalid bundle descriptor or occupied output"));
             }
             let index = usize::from(id);
-            if self.progress[index].position.get() != slot
+            if self.progress[index].cursor.get() as u16 != slot
                 || self.leased_bits[index >> 6].get().test((index & 63) as u32)
             {
                 return Err(invalid(
@@ -71,8 +71,7 @@ impl BufferRing {
             bits.set(bits.get().set((index & 63) as u32));
             let progress = &self.progress[index];
             progress.leases.set(1);
-            progress.offset.set(len as u32);
-            progress.kernel_done.set(true);
+            progress.cursor.set(super::DONE);
             *output = Some(BufferLease {
                 owner: self,
                 id: BufferId(id),

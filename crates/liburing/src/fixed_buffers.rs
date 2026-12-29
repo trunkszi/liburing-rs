@@ -41,30 +41,31 @@ assert_layout!(SlotWord, size = 8, align = 8);
 
 struct Slot {
     word: Cell<SlotWord>,
-    // Full-width public generations need 67 bits including the five lifecycle states.
-    // Retain the high three generation bits rather than shortening the u64 contract.
-    generation_high: Cell<u8>,
 }
 
+assert_layout!(Slot, size = 8, align = 8);
 impl Slot {
     fn new() -> Self {
         Self {
             word: Cell::new(SlotWord::new(0).patch(patch!(SlotWord { STATE: 0 }))),
-            generation_high: Cell::new(0),
         }
     }
     #[hot_inline]
-    fn generation(&self) -> u64 {
-        self.word.get().get(SlotWord::GENERATION) | (u64::from(self.generation_high.get()) << 61)
+    fn generation(&self, high: &Cell<u8>) -> u64 {
+        self.word.get().get(SlotWord::GENERATION) | (u64::from(high.get()) << 61)
     }
     #[hot_inline]
-    fn set_generation(&self, generation: u64) {
+    fn set_generation(&self, high: &Cell<u8>, generation: u64) {
         self.word.set(
             self.word
                 .get()
                 .patch(SlotWord::GENERATION.patch(generation & ((1 << 61) - 1))),
         );
-        self.generation_high.set((generation >> 61) as u8);
+        let upper = (generation >> 61) as u8;
+        if high.get() != upper {
+            cold_path();
+            high.set(upper);
+        }
     }
     #[hot_inline]
     fn state(&self) -> State {
@@ -86,6 +87,8 @@ impl Slot {
 struct Inner {
     ring: RegisterTarget,
     slots: Vec<Slot>,
+    // The public generation spans 64 bits. Keep its overflow bits out of the hot word.
+    high: Box<[Cell<u8>]>,
     storage: UnsafeCell<aligned::AlignedBytes>,
     base_ptr: *mut u8,
     stride: usize,
@@ -97,14 +100,13 @@ struct Inner {
     mock_registration: bool,
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn error(errno: i32) -> UringError {
     std::io::Error::from_raw_os_error(errno).into()
 }
 
 impl Inner {
-    #[inline(always)]
+    #[hot_inline]
     fn release(&self, id: BufferId) {
         let len = self.free_len.get();
         self.free[len].set(id.0);
@@ -146,7 +148,7 @@ impl Drop for Inner {
 
 /// A single-threaded pool registered as one ring's fixed-buffer table.
 ///
-/// Handles retain the registration after this owner is dropped. If final
+/// Handles retain storage even after owner-driven unregistration. If final
 /// completions are never reclaimed, teardown retains the allocations instead
 /// of freeing memory that the kernel may still access.
 pub struct FixedBufferPool {
@@ -154,6 +156,22 @@ pub struct FixedBufferPool {
 }
 
 impl FixedBufferPool {
+    pub(crate) fn force_unregister_for_drop(&mut self) -> bool {
+        let mut borrowed = false;
+        for slot in &self.inner.slots {
+            match slot.state() {
+                State::InFlight | State::Quarantined => return false,
+                State::CheckedOut => borrowed = true,
+                _ => {}
+            }
+        }
+        if borrowed && self.inner.registered.replace(false) {
+            // Closing the ring also releases registration. Never retry on a reused FD.
+            let _result = self.inner.unregister_kernel();
+        }
+        borrowed
+    }
+
     /// Allocate and register `buffer_count` zeroed buffers of `buffer_len` bytes.
     ///
     /// Each buffer is aligned to 4096 bytes. Construction allocates memory;
@@ -167,8 +185,8 @@ impl FixedBufferPool {
     /// This function does not intentionally panic.
     ///
     /// # Safety
-    /// `ring` must identify an initialized ring owned by this thread and outlive
-    /// this pool and every handle derived from it. No other owner may register,
+    /// `ring` must identify an initialized ring owned by this thread and stay
+    /// open until unregistration or the last pool or handle drop. No other owner may register,
     /// update, or unregister its fixed buffers during that lifetime. Ring access
     /// must remain serialized on this thread, including while handles are dropped.
     pub unsafe fn new(
@@ -193,8 +211,8 @@ impl FixedBufferPool {
     /// This function does not intentionally panic.
     ///
     /// # Safety
-    /// `ring` must identify an initialized ring owned by this thread and outlive
-    /// this pool and every handle derived from it. No other owner may register,
+    /// `ring` must identify an initialized ring owned by this thread and stay
+    /// open until unregistration or the last pool or handle drop. No other owner may register,
     /// update, or unregister its fixed buffers during that lifetime. Ring access
     /// must remain serialized on this thread, including while handles are dropped.
     pub unsafe fn with_alignment(
@@ -221,8 +239,8 @@ impl FixedBufferPool {
     /// # Panics
     /// Does not intentionally panic.
     /// # Safety
-    /// The target must stay live and unchanged on this thread until every pool handle
-    /// and waiting token is dropped. Own its buffer registration exclusively and retain
+    /// The target must stay live on this thread through unregistration, including
+    /// any delayed by handles. Own its buffer registration exclusively and retain
     /// all submitted allocations until final completion, including zero-copy notifications.
     pub unsafe fn with_target(
         ring: RegisterTarget,
@@ -244,6 +262,10 @@ impl FixedBufferPool {
         let total_bytes = stride.checked_mul(count).ok_or_else(allocation_overflow)?;
         let storage = aligned::AlignedBytes::allocate(total_bytes, alignment)?;
         let base_ptr = storage.as_ptr();
+        let mut high = Vec::new();
+        high.try_reserve_exact(count)
+            .map_err(|_| error(libc::ENOMEM))?;
+        high.resize(count, Cell::new(0_u8));
         let mut slots = Vec::new();
         let mut free = Vec::new();
         let mut iovecs = Vec::new();
@@ -275,6 +297,7 @@ impl FixedBufferPool {
             inner: Rc::new(Inner {
                 ring,
                 slots,
+                high: high.into_boxed_slice(),
                 storage: UnsafeCell::new(storage),
                 base_ptr,
                 stride,
@@ -296,7 +319,7 @@ impl FixedBufferPool {
     ///
     /// # Panics
     /// This function does not panic.
-    #[inline(always)]
+    #[hot_inline]
     pub fn checkout(&self) -> Result<FixedBufferHandle> {
         if !self.inner.registered.get() {
             return Err(error(libc::ENXIO));
@@ -310,11 +333,14 @@ impl FixedBufferPool {
         let id = self.inner.free[len].get();
         self.inner.free_len.set(len);
         let slot = &self.inner.slots[usize::from(id)];
-        let Some(generation) = slot.generation().checked_add(1) else {
+        let Some(generation) = slot
+            .generation(&self.inner.high[usize::from(id)])
+            .checked_add(1)
+        else {
             slot.set_state(State::Retired);
             return Err(error(libc::EOVERFLOW));
         };
-        slot.set_generation(generation);
+        slot.set_generation(&self.inner.high[usize::from(id)], generation);
         slot.set_state(State::CheckedOut);
         Ok(FixedBufferHandle {
             inner: Rc::clone(&self.inner),
@@ -402,7 +428,7 @@ impl FixedBufferPool {
             .slots
             .get(usize::from(id.0))
             .ok_or_else(|| error(libc::EINVAL))?;
-        if slot.generation() != generation {
+        if slot.generation(&self.inner.high[usize::from(id.0)]) != generation {
             return Err(not_in_flight(id.0));
         }
         // SAFETY: The caller establishes final completion for this generation,
@@ -438,294 +464,19 @@ impl FixedBufferPool {
     }
 }
 
-/// Exclusive user-space access to a registered buffer that is not in flight.
-///
-/// Dropping this handle returns its slot to the pool. Submission must consume it
-/// through [`Self::into_in_flight`] before the kernel can access its bytes.
-pub struct FixedBufferHandle {
-    inner: Rc<Inner>,
-    id: BufferId,
-    generation: u64,
-}
-
-impl FixedBufferHandle {
-    /// Return the fixed-buffer index to write into a fixed I/O SQE.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[must_use]
-    #[inline]
-    pub const fn id(&self) -> BufferId {
-        self.id
-    }
-
-    /// Borrow initialized bytes while no kernel operation owns this slot.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[must_use]
-    #[inline(always)]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: A non-cloneable handle exclusively owns a CheckedOut slot;
-        // no kernel operation or mutable borrow can coexist with this borrow.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.inner.buffer_size) }
-    }
-
-    /// Mutably borrow bytes before submission or after final completion.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[inline(always)]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: The non-cloneable handle has exclusive CheckedOut ownership,
-        // and its mutable borrow prevents any other user-space access.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.inner
-                    .base_ptr
-                    .add(usize::from(self.id.0) * self.inner.stride),
-                self.inner.buffer_size,
-            )
-        }
-    }
-
-    /// Return the stable address used when preparing a fixed write request.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[must_use]
-    #[inline(always)]
-    pub fn as_ptr(&self) -> *const u8 {
-        // SAFETY: This handle's validated ID selects its disjoint initialized
-        // range in the slab retained by its Rc owner.
-        unsafe {
-            self.inner
-                .base_ptr
-                .add(usize::from(self.id.0) * self.inner.stride)
-        }
-    }
-
-    /// Return the stable address used when preparing a fixed read request.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.as_mut_slice().as_mut_ptr()
-    }
-
-    /// Transfer byte access to an operation until its own final CQE arrives.
-    ///
-    /// Call this before publishing the SQE. Dropping the returned token does
-    /// not recycle memory, even if the cancellation control request completed.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[must_use]
-    #[inline(always)]
-    pub fn into_in_flight(self) -> InFlightWaitingBuffer {
-        self.inner.slots[usize::from(self.id.0)].set_state(State::InFlight);
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: The consumed handle will not drop; its one Rc owner is moved exactly once into
-        // the token.
-        let inner = unsafe { std::ptr::read(&this.inner) };
-        InFlightWaitingBuffer {
-            inner,
-            id: this.id,
-            generation: this.generation,
-        }
-    }
-}
-
-impl Drop for FixedBufferHandle {
-    #[inline]
-    fn drop(&mut self) {
-        let slot = &self.inner.slots[usize::from(self.id.0)];
-        if slot.generation() == self.generation
-            && slot.word.get().matches(pattern!(SlotWord { STATE == 2 }))
-        {
-            self.inner.release(self.id);
-        }
-    }
-}
-
-/// A submitted buffer whose memory remains inaccessible until final completion.
-///
-/// Dropping this token changes `InFlight` to `Quarantined`. The pool continues
-/// retaining its backing memory until `reclaim_completed` is explicitly called.
-pub struct InFlightWaitingBuffer {
-    inner: Rc<Inner>,
-    id: BufferId,
-    generation: u64,
-}
-
-impl InFlightWaitingBuffer {
-    /// Return the slot whose original operation must complete before reuse.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[must_use]
-    #[inline]
-    pub const fn id(&self) -> BufferId {
-        self.id
-    }
-
-    /// Return the checkout generation to retain with the operation's completion ID.
-    ///
-    /// Use it with [`FixedBufferPool::reclaim_completed_generation`] if this
-    /// waiting token must be dropped before the target's final completion.
-    ///
-    /// # Errors
-    /// This function does not return errors.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    #[must_use]
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Returns the stable base address of the registered allocation.
-    ///
-    /// Forming the pointer does not borrow the bytes. Do not dereference it
-    /// while the kernel owns the buffer.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[must_use]
-    #[inline(always)]
-    pub fn as_ptr(&self) -> *mut u8 {
-        // SAFETY: The token retains the slab and its validated ID; computing
-        // the address does not borrow any bytes accessed by the kernel.
-        unsafe {
-            self.inner
-                .base_ptr
-                .add(usize::from(self.id.0) * self.inner.stride)
-        }
-    }
-
-    /// Returns the registered allocation length in bytes.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[must_use]
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.inner.buffer_size
-    }
-
-    /// Reports whether the registered allocation is empty.
-    ///
-    /// Pool construction rejects a zero length, so a live token is never empty.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[must_use]
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Mark cancellation or abandonment without authorizing memory reuse.
-    ///
-    /// Repeated calls on the same quarantined operation succeed.
-    ///
-    /// # Errors
-    /// Returns an error if this token's checkout has already been reclaimed.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    pub fn quarantine(&mut self) -> Result<()> {
-        let slot = &self.inner.slots[usize::from(self.id.0)];
-        if slot.generation() != self.generation
-            || !matches!(slot.state(), State::InFlight | State::Quarantined)
-        {
-            return Err(not_in_flight(self.id.0));
-        }
-        slot.set_state(State::Quarantined);
-        Ok(())
-    }
-
-    /// Recover exclusive byte access after this operation has fully completed.
-    ///
-    /// Dropping the returned handle then returns its slot to the free stack.
-    ///
-    /// # Errors
-    /// Returns an error if this token's checkout has already been reclaimed.
-    ///
-    /// # Panics
-    /// This function does not panic.
-    ///
-    /// # Safety
-    /// The caller must establish the same final-CQE and no-further-DMA contract
-    /// as [`FixedBufferPool::reclaim_completed`]. An operation never submitted
-    /// may also be completed here after removing every staged SQE reference.
-    #[inline(always)]
-    pub unsafe fn complete(self) -> Result<FixedBufferHandle> {
-        let slot = &self.inner.slots[usize::from(self.id.0)];
-        if slot.generation() != self.generation
-            || !matches!(slot.state(), State::InFlight | State::Quarantined)
-        {
-            return Err(not_in_flight(self.id.0));
-        }
-        slot.set_state(State::CheckedOut);
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: Validation succeeded before suppressing Drop; this moves the token's sole Rc
-        // owner once.
-        let inner = unsafe { std::ptr::read(&this.inner) };
-        Ok(FixedBufferHandle {
-            inner,
-            id: this.id,
-            generation: this.generation,
-        })
-    }
-}
-
-impl Drop for InFlightWaitingBuffer {
-    #[inline]
-    fn drop(&mut self) {
-        let slot = &self.inner.slots[usize::from(self.id.0)];
-        if slot.generation() == self.generation && slot.state() == State::InFlight {
-            slot.set_state(State::Quarantined);
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
+mod handle;
+pub use handle::{FixedBufferHandle, InFlightWaitingBuffer};
+#[cold_sink]
 fn allocation_overflow() -> UringError {
     UringError::syscalls("aligned_alloc", libc::EINVAL)
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn exhausted() -> UringError {
     UringError::FixedBuffersExhausted
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn not_in_flight(id: u16) -> UringError {
     UringError::BufferNotInFlight(id)
 }

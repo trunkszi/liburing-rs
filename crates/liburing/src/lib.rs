@@ -125,6 +125,8 @@
 //! drop(dispatcher);
 //! ```
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 pub mod backend;
 pub mod buffer_ring;
 pub mod config;

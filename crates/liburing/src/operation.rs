@@ -21,15 +21,15 @@ pub(crate) struct TrackedOperation {
 }
 
 impl TrackedOperation {
-    #[inline]
-    pub(crate) fn release(mut self) -> Result<()> {
-        if let Some(buffer) = self.buffer.take() {
-            // SAFETY: Called only after terminal slab observation, including the
-            // required notification, or rollback before publishing the SQE.
-            drop(unsafe { buffer.complete() }?);
-        }
-        drop(self.socket.take());
-        Ok(())
+    #[hot_inline]
+    pub(crate) fn complete_buffer(
+        &mut self,
+    ) -> Result<Option<crate::fixed_buffers::FixedBufferHandle>> {
+        // SAFETY: Only terminal CQEs or unpublished SQEs surrender their DMA token.
+        self.buffer
+            .take()
+            .map(|token| unsafe { token.complete() })
+            .transpose()
     }
 }
 
@@ -103,6 +103,21 @@ pub(crate) fn validate(sqe: &RawSqe, admission: OpcodeSet, mode_name: &'static s
     Ok(())
 }
 
+#[hot_inline]
+pub(crate) fn resolve(
+    id: OperationId,
+    identities: &crate::identity_map::IdentityMap,
+    operations: &OperationSlab<TrackedOperation>,
+) -> Option<OperationKey> {
+    identities.get(&id).copied().or_else(|| {
+        let key = OperationKey::from_payload(id.payload()).ok()?;
+        operations
+            .get(key)
+            .is_ok_and(|metadata| metadata.original == id)
+            .then_some(key)
+    })
+}
+
 pub(crate) enum OperationIdentity {
     Caller(OperationId),
     Keyed(SubsystemId),
@@ -144,7 +159,11 @@ pub(crate) fn stage(
     validate(&sqe, admission, mode_name)?;
     let kind = operation_kind(&sqe);
     let translate_target = match sqe.opcode {
-        backend::sys::sqe::IORING_OP_ASYNC_CANCEL => sqe.operation_flags & (2 | 4) == 0,
+        backend::sys::sqe::IORING_OP_ASYNC_CANCEL => {
+            const FD_ANY_OP: u32 = (1 << 1) | (1 << 2) | (1 << 5);
+            const USERDATA: u32 = 1 << 4;
+            sqe.operation_flags & FD_ANY_OP == 0 || sqe.operation_flags & USERDATA != 0
+        }
         backend::sys::sqe::IORING_OP_POLL_REMOVE | backend::sys::sqe::IORING_OP_TIMEOUT_REMOVE => {
             true
         }
@@ -157,15 +176,7 @@ pub(crate) fn stage(
     };
     let target = if translate_target {
         let id = OperationId::from_raw(sqe.addr);
-        if keyed {
-            OperationKey::from_payload(id.payload()).ok().filter(|key| {
-                operations
-                    .get(*key)
-                    .is_ok_and(|metadata| metadata.original == id && metadata.keyed)
-            })
-        } else {
-            identities.get(&id).copied()
-        }
+        resolve(id, identities, operations)
     } else {
         None
     };
@@ -183,6 +194,9 @@ pub(crate) fn stage(
             None => 0,
         };
     }
+    if let Some(target) = target.filter(|_| cancels_target) {
+        operations.mark_canceling(target)?;
+    }
     let key = operations.insert_with(kind, |key| {
         if keyed {
             original = OperationId::pack(original.subsystem_id(), key.payload());
@@ -196,9 +210,6 @@ pub(crate) fn stage(
             socket: buffer.1.take(),
         }
     })?;
-    if let Some(target) = target.filter(|_| cancels_target) {
-        operations.mark_canceling(target)?;
-    }
     sqe.user_data = OperationId::pack(original.subsystem_id(), key.payload()).raw();
     if let Some(slot) = vacant_slot {
         identities.insert_at(slot, original, key);

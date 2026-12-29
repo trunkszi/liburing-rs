@@ -51,11 +51,31 @@ pub struct BufferRing {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
+// Bundles and incremental selection are mutually exclusive. The cursor
+// holds a descriptor position or a byte offset; neither needs bit 31.
+const DONE: u32 = 1 << 31;
 struct Progress {
-    offset: Cell<u32>,
-    leases: Cell<usize>,
-    kernel_done: Cell<bool>,
-    position: Cell<u16>,
+    cursor: Cell<u32>,
+    leases: Cell<u32>,
+}
+assert_layout!(Progress, size = 8, align = 4);
+
+impl Progress {
+    #[hot_inline]
+    fn claim(&self, offset: u32, result: i32, more: bool) -> Result<()> {
+        if more && result < 0 {
+            return Err(invalid("negative incremental completion"));
+        }
+        let leases = self
+            .leases
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| invalid("too many outstanding segments"))?;
+        self.cursor
+            .set(if more { offset + result as u32 } else { DONE });
+        self.leases.set(leases);
+        Ok(())
+    }
 }
 
 impl BufferRing {
@@ -152,10 +172,8 @@ impl BufferRing {
         let buffer_ring = BufferRingStorage::new(entries)?;
         let progress = (0..entries)
             .map(|_| Progress {
-                offset: Cell::new(0),
+                cursor: Cell::new(0),
                 leases: Cell::new(0),
-                kernel_done: Cell::new(false),
-                position: Cell::new(0),
             })
             .collect();
         let mut record = IoUringBufReg {
@@ -313,7 +331,7 @@ impl BufferRing {
     /// Transfers the payload described by a receive CQE into an exclusive lease.
     ///
     /// Operation-level `IORING_CQE_F_MORE` is permitted for multishot receives;
-    /// With incremental registration, each CQE leases a disjoint segment. BUF_MORE
+    /// incremental CQEs lease disjoint segments, including empty datagrams. BUF_MORE
     /// keeps the kernel's remaining suffix active; recycling waits for the final CQE
     /// and every outstanding segment lease. Other groups reject BUF_MORE.
     /// Pass error completions here as well: when
@@ -362,23 +380,22 @@ impl BufferRing {
         let bit = (index & 63) as u32;
         let bits = leased.get();
         let progress = &self.progress[index];
-        if bits.test(bit) && (!self.incremental || progress.kernel_done.get()) {
+        if bits.test(bit) && (!self.incremental || progress.cursor.get() == DONE) {
             return Err(invalid("selected buffer is already leased"));
         }
-        let offset = progress.offset.get();
+        let offset = if self.incremental {
+            progress.cursor.get()
+        } else {
+            0
+        };
         if result > 0 && result as u32 > self.buffer_len - offset {
             if !self.incremental {
                 self.return_buffer(id);
             }
             return Err(invalid("completion payload exceeds buffer capacity"));
         }
-        if more && result <= 0 {
-            return Err(invalid("incremental completion must advance payload"));
-        }
+        progress.claim(offset, result, more)?;
         leased.set(bits.set(bit));
-        progress.offset.set(offset + result.max(0) as u32);
-        progress.kernel_done.set(!more);
-        progress.leases.set(progress.leases.get() + 1);
         let lease = BufferLease {
             owner: self,
             id,
@@ -422,8 +439,12 @@ impl BufferRing {
     #[inline]
     fn publish(&self, id: u16, offset: i32) {
         self.progress[usize::from(id)]
-            .position
-            .set(self.buffer_ring.tail().wrapping_add(offset as u16));
+            .cursor
+            .set(if self.incremental {
+                0
+            } else {
+                u32::from(self.buffer_ring.tail().wrapping_add(offset as u16))
+            });
         self.buffer_ring.publish(
             self.buffer_pointer(id),
             self.buffer_len,
@@ -440,8 +461,6 @@ impl BufferRing {
         let index = usize::from(id.0);
         let bits = &self.leased_bits[index >> 6];
         bits.set(bits.get().clear((index & 63) as u32));
-        self.progress[index].offset.set(0);
-        self.progress[index].kernel_done.set(false);
         self.returned.set(self.returned.get().wrapping_add(1));
     }
 
@@ -601,20 +620,18 @@ impl Drop for BufferLease<'_> {
         let progress = &self.owner.progress[usize::from(self.id.0)];
         let remaining = progress.leases.get() - 1;
         progress.leases.set(remaining);
-        if remaining == 0 && progress.kernel_done.get() {
+        if remaining == 0 && progress.cursor.get() == DONE {
             self.owner.return_buffer(self.id);
         }
     }
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn invalid(message: &'static str) -> UringError {
     UringError::InvalidConfig(message)
 }
 
-#[cold]
-#[inline(never)]
+#[cold_sink]
 fn kernel_error(result: i32) -> UringError {
     UringError::Syscall {
         operation: "buffer ring",

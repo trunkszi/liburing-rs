@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::{Proactor, ProactorStats};
+use super::{Flags, Proactor, ProactorStats};
 use crate::{
     CompletionDispatcher, Result, UringError, backend,
     backend::{EnterFlags, types},
@@ -300,7 +300,16 @@ impl Proactor {
                 "wait count exceeds completion capacity",
             ));
         }
-        let (_, state) = self.publish()?;
+        let state = loop {
+            let (published, state) = self.publish()?;
+            if self.staged.is_empty() {
+                break state;
+            }
+            let consumed = self.advance_state(state, true)?;
+            if published == 0 && consumed == 0 {
+                break self.sq_state()?;
+            }
+        };
         if self.cq_ready()? >= min_complete as usize {
             self.advance_state(state, true)?;
         } else {
@@ -363,7 +372,7 @@ impl Proactor {
     }
 
     fn check_drive(&self) -> Result<()> {
-        if self.dispatching {
+        if self.flags.test(Flags::DISPATCHING) {
             return Err(UringError::ReentrantDispatch);
         }
         if self.ring.is_none() {

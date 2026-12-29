@@ -11,6 +11,7 @@ fn pool(count: u16) -> FixedBufferPool {
         inner: Rc::new(Inner {
             ring: RegisterTarget::VfsFd(-1),
             slots,
+            high: vec![Cell::new(0); usize::from(count)].into_boxed_slice(),
             storage: UnsafeCell::new(storage),
             base_ptr,
             stride: 64,
@@ -178,7 +179,7 @@ fn cancel_order_preserves_reused_generation() -> Result<()> {
 #[test]
 fn spent_generation_retires_without_blocking_slots() -> Result<()> {
     let mut pool = pool(2);
-    pool.inner.slots[0].set_generation(u64::MAX);
+    pool.inner.slots[0].set_generation(&pool.inner.high[0], u64::MAX);
     assert!(matches!(
         pool.checkout(),
         Err(UringError::Syscall {
@@ -192,7 +193,7 @@ fn spent_generation_retires_without_blocking_slots() -> Result<()> {
     assert_eq!(remaining.id(), BufferId(1));
     assert!(pool.unregister().is_err());
     drop(remaining);
-    pool.inner.slots[1].set_generation(u64::MAX);
+    pool.inner.slots[1].set_generation(&pool.inner.high[1], u64::MAX);
     assert!(matches!(
         pool.checkout(),
         Err(UringError::Syscall {
@@ -281,8 +282,7 @@ fn pending_dma_retains_the_entire_slab() -> Result<()> {
         assert_eq!(*base, 31);
         assert_eq!(*base.add(64), 47);
         assert_eq!(*base.add(128 + 31), 59);
-        let layout =
-            std::alloc::Layout::from_size_align(192, 64).map_err(|_| error(libc::EINVAL))?;
+        let layout = aligned::AlignedBytes::layout(192, 64)?;
         std::alloc::dealloc(base, layout);
     }
     Ok(())
@@ -292,15 +292,38 @@ fn pending_dma_retains_the_entire_slab() -> Result<()> {
 fn full_width_generation_survives_packed_boundary() -> Result<()> {
     for previous in [(1_u64 << 61) - 1, (1_u64 << 63) - 1, u64::MAX - 1] {
         let pool = pool(1);
-        pool.inner.slots[0].set_generation(previous);
+        pool.inner.slots[0].set_generation(&pool.inner.high[0], previous);
         let waiting = pool.checkout()?.into_in_flight();
         assert_eq!(waiting.generation(), previous + 1);
         assert_eq!(pool.inner.slots[0].state(), State::InFlight);
         // SAFETY: Fixture has no kernel registration or submitted DMA operation.
         drop(unsafe { waiting.complete()? });
-        assert_eq!(pool.inner.slots[0].generation(), previous + 1);
+        assert_eq!(
+            pool.inner.slots[0].generation(&pool.inner.high[0]),
+            previous + 1
+        );
         assert_eq!(pool.available(), 1);
         detach(&pool);
     }
+    Ok(())
+}
+
+#[test]
+fn detached_handle_keeps_storage_without_registration() -> Result<()> {
+    let mut pool = pool(2);
+    let mut handle = pool.checkout()?;
+    let token = pool.checkout()?.into_in_flight();
+    assert!(!pool.force_unregister_for_drop());
+    assert!(pool.inner.registered.get());
+    // SAFETY: The mock registration never published this token.
+    drop(unsafe { token.complete() }?);
+    assert!(pool.force_unregister_for_drop());
+    assert!(!pool.inner.registered.get());
+    let owner = Rc::downgrade(&pool.inner);
+    drop(pool);
+    handle.as_mut_slice()[0] = 7;
+    assert_eq!(handle.as_slice()[0], 7);
+    drop(handle);
+    assert!(owner.upgrade().is_none());
     Ok(())
 }
