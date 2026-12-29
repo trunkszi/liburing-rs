@@ -90,6 +90,17 @@ pub unsafe fn register_query(target: RegisterTarget, header: &mut IoUringQueryHd
     }
 }
 
+const fn has_inventory_prefix(size: u32) -> bool {
+    // Older inventories end after sqe_flags. The zeroed suffix denotes absent counts.
+    size >= core::mem::offset_of!(IoUringQueryOpcode, nr_query_opcodes) as u32
+}
+
+const _: () = {
+    assert!(!has_inventory_prefix(39));
+    assert!(has_inventory_prefix(40));
+    assert!(has_inventory_prefix(48));
+};
+
 /// Reads the kernel-wide opcode inventory, independently of per-ring feature negotiation.
 /// A legacy 40-byte response leaves `nr_query_opcodes` at zero.
 /// # Errors
@@ -110,8 +121,7 @@ pub fn query_opcode_inventory(target: RegisterTarget) -> Result<IoUringQueryOpco
     if header.result < 0 {
         return Err(UringError::syscalls("io_uring_query", header.result));
     }
-    // Older inventories end after sqe_flags. The zeroed suffix denotes absent counts.
-    if header.size < core::mem::offset_of!(IoUringQueryOpcode, nr_query_opcodes) as u32 {
+    if !has_inventory_prefix(header.size) {
         return Err(UringError::UnsupportedCapability(
             "truncated opcode inventory",
         ));
