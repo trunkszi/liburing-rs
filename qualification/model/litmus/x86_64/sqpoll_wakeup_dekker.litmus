@@ -1,0 +1,8 @@
+X86 sqpoll_wakeup_dekker
+"Either the application sees NEED_WAKEUP or the SQPOLL thread sees the new tail"
+{ 1:EBX=1; }
+ P0              | P1                ;
+ MOV [tail],$1   | XCHG [flags],EBX  ;
+ MFENCE          | MOV EAX,[tail]    ;
+ MOV EAX,[flags] |                   ;
+exists (0:EAX=0 /\ 1:EAX=0)

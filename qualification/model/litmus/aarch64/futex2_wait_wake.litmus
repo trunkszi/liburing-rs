@@ -1,0 +1,10 @@
+AArch64 futex2_wait_wake
+"No lost wake between the waiter count and the futex word, and no stale payload after a wake"
+{ 0:X1=data; 0:X3=word; 0:X5=waiters; 1:X1=data; 1:X3=word; 1:X5=waiters; }
+ P0           | P1                 ;
+ MOV W0,#1    | MOV W6,#1          ;
+ STR W0,[X1]  | LDADD W6,W7,[X5]   ;
+ STLR W0,[X3] | DMB ISH            ;
+ DMB ISH      | LDAR W2,[X3]       ;
+ LDR W4,[X5]  | LDR W0,[X1]        ;
+exists ((0:X4=0 /\ 1:X2=0) \/ (1:X2=1 /\ 1:X0=0))

@@ -1,0 +1,9 @@
+AArch64 pbuf_ring_tail_release
+"A provided buffer becomes selectable only with its complete descriptor"
+{ 0:X1=addr; 0:X3=len; 0:X5=tail; 1:X1=addr; 1:X3=len; 1:X5=tail; }
+ P0           | P1           ;
+ MOV W0,#1    | LDAR W4,[X5] ;
+ STR W0,[X1]  | LDR W0,[X1]  ;
+ STR W0,[X3]  | LDR W2,[X3]  ;
+ STLR W0,[X5] |              ;
+exists (1:X4=1 /\ (1:X0=0 \/ 1:X2=0))

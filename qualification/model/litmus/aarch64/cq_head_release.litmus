@@ -1,0 +1,10 @@
+AArch64 cq_head_release
+"The kernel may refill a CQE slot only after the application has finished reading it"
+{ 0:X1=cqe; 0:X3=head; 1:X1=cqe; 1:X3=head; }
+ P0           | P1          ;
+ LDR W0,[X1]  | LDR W2,[X3] ;
+ MOV W2,#1    | CBZ W2,LC00 ;
+ STLR W2,[X3] | MOV W0,#2   ;
+              | STR W0,[X1] ;
+              | LC00:       ;
+exists (0:X0=2 /\ 1:X2=1)

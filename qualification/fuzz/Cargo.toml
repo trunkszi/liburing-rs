@@ -1,0 +1,62 @@
+[package]
+name = "qual-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# cargo-fuzz builds with its own sanitizer flags, so it keeps a separate graph and lock file.
+[workspace]
+
+[dependencies]
+liburing = { path = "../../crates/liburing", default-features = false }
+uarch = { git = "https://github.com/trunkszi/uarch-rs.git", branch = "main", default-features = false }
+libc = { version = "0.2", default-features = false }
+libfuzzer-sys = { version = "0.4", default-features = false, features = ["arbitrary-derive", "link_libfuzzer"] }
+mimalloc = { version = "0.1", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[[bin]]
+name = "uapi_oracle_rs"
+path = "src/bin/uapi_oracle_rs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_uapi_cqe"
+path = "fuzz_targets/fuzz_uapi_cqe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_slab_stateful"
+path = "fuzz_targets/fuzz_slab_stateful.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_payload_route"
+path = "fuzz_targets/fuzz_payload_route.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_buffer_ring"
+path = "fuzz_targets/fuzz_buffer_ring.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,11 @@
+/target/
+/out/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.pyc
