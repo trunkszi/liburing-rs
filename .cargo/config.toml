@@ -1,3 +1,10 @@
+[alias]
+xtask = "run --locked --quiet -p xtask --"
+
+[net]
+# The git CLI reuses the host's proxy and credential settings.
+git-fetch-with-cli = true
+
 [env]
 # Resource-accounting cases run serially on independent thread-confined rings.
 RUST_TEST_THREADS = "1"

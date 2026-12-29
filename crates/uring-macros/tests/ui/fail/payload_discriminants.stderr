@@ -1,0 +1,17 @@
+error: discriminant must be an integer literal
+ --> tests/ui/fail/payload_discriminants.rs:5:13
+  |
+5 |     Value = 1 + 1,
+  |             ^^^^^
+
+error: discriminant must be an integer literal
+  --> tests/ui/fail/payload_discriminants.rs:10:13
+   |
+10 |     Value = -1,
+   |             ^^
+
+error: explicit discriminants require a fieldless enum
+  --> tests/ui/fail/payload_discriminants.rs:16:5
+   |
+16 |     Empty = 1,
+   |     ^^^^^^^^^

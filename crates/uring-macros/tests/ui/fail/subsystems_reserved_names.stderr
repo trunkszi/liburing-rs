@@ -1,0 +1,59 @@
+error: subsystem variant `ALL` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:3:36
+  |
+3 | define_subsystems! { enum Plain0 { ALL = 1 } }
+  |                                    ^^^
+
+error: subsystem variant `ALL` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:4:34
+  |
+4 | define_subsystems! { enum Raw0 { r#ALL = 1 } }
+  |                                  ^^^^^
+
+error: subsystem variant `id` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:5:36
+  |
+5 | define_subsystems! { enum Plain1 { id = 1 } }
+  |                                    ^^
+
+error: subsystem variant `id` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:6:34
+  |
+6 | define_subsystems! { enum Raw1 { r#id = 1 } }
+  |                                  ^^^^
+
+error: subsystem variant `from_id` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:7:36
+  |
+7 | define_subsystems! { enum Plain2 { from_id = 1 } }
+  |                                    ^^^^^^^
+
+error: subsystem variant `from_id` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:8:34
+  |
+8 | define_subsystems! { enum Raw2 { r#from_id = 1 } }
+  |                                  ^^^^^^^^^
+
+error: subsystem variant `dispatcher` conflicts with a generated routing item
+ --> tests/ui/fail/subsystems_reserved_names.rs:9:36
+  |
+9 | define_subsystems! { enum Plain3 { dispatcher = 1 } }
+  |                                    ^^^^^^^^^^
+
+error: subsystem variant `dispatcher` conflicts with a generated routing item
+  --> tests/ui/fail/subsystems_reserved_names.rs:10:34
+   |
+10 | define_subsystems! { enum Raw3 { r#dispatcher = 1 } }
+   |                                  ^^^^^^^^^^^^
+
+error: subsystem variant `try_from` conflicts with a generated routing item
+  --> tests/ui/fail/subsystems_reserved_names.rs:11:36
+   |
+11 | define_subsystems! { enum Plain4 { try_from = 1 } }
+   |                                    ^^^^^^^^
+
+error: subsystem variant `try_from` conflicts with a generated routing item
+  --> tests/ui/fail/subsystems_reserved_names.rs:12:34
+   |
+12 | define_subsystems! { enum Raw4 { r#try_from = 1 } }
+   |                                  ^^^^^^^^^^

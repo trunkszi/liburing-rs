@@ -4,13 +4,16 @@
 //! [`define_subsystems`] declares a fieldless subsystem enum whose discriminants
 //! are unique ids in `1..=255`. Id `0` is reserved for proactor-owned
 //! cancellation control. Generated dispatchers borrow one worker state and route completions
-//! through a statically compiled match using the `liburing` runtime API.
+//! through a statically compiled match using the `liburing` runtime API. Expansions follow the
+//! name under which the calling package depends on `liburing`, including a renamed dependency.
 
 #![deny(missing_docs)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use proc_macro::TokenStream;
 
 mod payload;
+mod runtime;
 mod subsystems;
 
 /// Pack a struct or enum into the low 56 bits of an operation payload.
@@ -64,6 +67,18 @@ mod subsystems;
 /// Primitive-looking aliases cannot supply a different field width.
 ///
 /// Signed aliases are rejected even when their storage size matches.
+///
+/// ```compile_fail
+/// use uring_macros::OperationPayloadCodec;
+///
+/// #[allow(non_camel_case_types)]
+/// type u8 = i8;
+///
+/// #[derive(OperationPayloadCodec)]
+/// struct SignedAlias {
+///     value: u8,
+/// }
+/// ```
 ///
 /// # Errors
 ///

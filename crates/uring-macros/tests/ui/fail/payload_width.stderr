@@ -1,0 +1,27 @@
+error: OperationPayloadCodec packed width is 64 bits; the maximum is 56
+ --> tests/ui/fail/payload_width.rs:4:16
+  |
+4 |   struct TooWide {
+  |  ________________^
+5 | |     high: u32,
+6 | |     low: u32,
+7 | | }
+  | |_^
+
+error: OperationPayloadCodec packed width is 64 bits; the maximum is 56
+  --> tests/ui/fail/payload_width.rs:12:12
+   |
+12 |     Fields { high: u32, low: u32 },
+   |            ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: OperationPayloadCodec packed width is 57 bits; the maximum is 56
+  --> tests/ui/fail/payload_width.rs:16:1
+   |
+16 | enum TooWideWithTag {
+   | ^^^^
+
+error: discriminant does not fit in 56 bits
+  --> tests/ui/fail/payload_width.rs:24:5
+   |
+24 |     Overflow,
+   |     ^^^^^^^^

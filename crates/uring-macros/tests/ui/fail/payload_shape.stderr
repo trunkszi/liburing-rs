@@ -1,0 +1,31 @@
+error: OperationPayloadCodec does not support unions
+ --> tests/ui/fail/payload_shape.rs:4:1
+  |
+4 | / union Overlay {
+5 | |     value: u8,
+6 | | }
+  | |_^
+
+error: OperationPayloadCodec does not support generic types
+ --> tests/ui/fail/payload_shape.rs:9:15
+  |
+9 | struct Generic<T> {
+  |               ^^^
+
+error: OperationPayloadCodec requires at least one variant
+  --> tests/ui/fail/payload_shape.rs:14:1
+   |
+14 | enum Empty {}
+   | ^^^^
+
+error: OperationPayloadCodec fields must be primitive u8, u16, or u32, optionally qualified by core::primitive or std::primitive
+  --> tests/ui/fail/payload_shape.rs:19:11
+   |
+19 |     text: &'static str,
+   |           ^^^^^^^^^^^^
+
+error: OperationPayloadCodec fields must be primitive u8, u16, or u32, optionally qualified by core::primitive or std::primitive
+  --> tests/ui/fail/payload_shape.rs:24:12
+   |
+24 |     value: u64,
+   |            ^^^
