@@ -480,6 +480,78 @@ fn sqpoll_sleep_handshake_and_idle() {
         }
     }
 }
+fn blocked_signals() -> u64 {
+    let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+    let mask = status.lines().find_map(|line| line.strip_prefix("SigBlk:"));
+    u64::from_str_radix(mask.unwrap().trim(), 16).unwrap()
+}
+#[test]
+fn sqpoll_nommap_setup_survives_sigusr1() {
+    use std::{os::unix::thread::JoinHandleExt, sync::atomic::*, thread, time::*};
+    extern "C" fn ignore(_: libc::c_int) {}
+    // SAFETY: The handler is async-signal-safe; a zeroed set is valid. SIGUSR2 marks the mask.
+    unsafe {
+        libc::signal(libc::SIGUSR1, ignore as *const () as usize);
+        let mut marker = std::mem::zeroed();
+        libc::sigaddset(&mut marker, libc::SIGUSR2);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &marker, std::ptr::null_mut());
+    }
+    let worker = thread::spawn(|| {
+        let mask = blocked_signals();
+        assert_eq!(mask & (1 << (libc::SIGSYS - 1)), 0);
+        let flags = IORING_SETUP_SQPOLL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_CQSIZE;
+        let params = IoUringParams {
+            flags: flags | IORING_SETUP_NO_MMAP | IORING_SETUP_REGISTERED_FD_ONLY,
+            cq_entries: 8,
+            sq_thread_idle: 1,
+            ..Default::default()
+        };
+        for round in 0..25 {
+            let mut rings = [(); 8].map(|()| {
+                let ring = NativeRing::<Sqe64, Cqe16>::with_params(4, params).unwrap();
+                assert_eq!(blocked_signals(), mask);
+                let cq = ring.params().cq_off;
+                let tail = (cq.user_addr + u64::from(cq.tail)) as *mut u32;
+                // SAFETY: The live ring retains this aligned word for atomic access only.
+                (ring, unsafe { AtomicU32::from_ptr(tail) })
+            });
+            for id in 1..=2 {
+                let nop = RawSqe {
+                    user_data: round << 8 | u64::from(id),
+                    ..Default::default()
+                };
+                for (ring, tail) in &mut rings {
+                    // SAFETY: NOP has no operands and its initialized SQE is copied.
+                    unsafe { ring.submission().unwrap().push(&nop).unwrap() };
+                    ring.submission().unwrap().publish_and_need_wakeup();
+                    ring.enter(0, 0, IORING_ENTER_SQ_WAKEUP).unwrap();
+                    let start = Instant::now();
+                    while tail.load(Ordering::Acquire) != id {
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                        thread::yield_now();
+                    }
+                }
+                // An idle hold exposes a late tail reset that the next completion would repair.
+                thread::sleep(Duration::from_millis(50));
+                for (ring, tail) in &mut rings {
+                    assert_eq!(tail.load(Ordering::Acquire), id, "round {round}");
+                    let mut cq = ring.completion();
+                    cq.refresh_tail();
+                    assert_eq!(cq.pop().unwrap().user_data, nop.user_data);
+                    assert_eq!(cq.commit_head(), 1);
+                    // SAFETY: Every NOP published so far completed and was consumed.
+                    unsafe { ring.confirm_drained() };
+                }
+            }
+        }
+    });
+    while !worker.is_finished() {
+        // SAFETY: The unjoined handle keeps this pthread identity valid.
+        unsafe { libc::pthread_kill(worker.as_pthread_t(), libc::SIGUSR1) };
+        thread::sleep(Duration::from_micros(400));
+    }
+    worker.join().unwrap();
+}
 
 #[test]
 fn adopted_registration_survives_views() {
