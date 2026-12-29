@@ -124,9 +124,6 @@ pub fn uring_probe_cold_submit(errno: i32) -> bool {
     UringError::cold_submit(errno) == UringError::Submit(errno)
 }
 
-/// Exported symbols that must be placed in `.text.unlikely`.
-pub const COLD_SYMBOLS: [&str; 1] = ["uring_probe_cold_submit"];
-
 /// Where a probe may load a 64-bit immediate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WideImmediate {
