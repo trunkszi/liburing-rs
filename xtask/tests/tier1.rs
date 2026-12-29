@@ -101,6 +101,42 @@ fn payload_mask_needs_bmi2_level() {
 }
 
 #[test]
+fn inlined_cold_function_is_rejected() {
+    let object = symbols("_ZN8liburing11cold_submit17h0E", ".text.unlikely.x");
+    let expected =
+        |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+    assert_eq!(
+        object
+            .check_cold_sections(&expected(&["cold_submit"]))
+            .expect("placed out of line"),
+        1
+    );
+    let error = object
+        .check_cold_sections(&expected(&["cold_submit", "cold_wait"]))
+        .expect_err("no symbol left");
+    assert!(error.to_string().contains("cold_wait"), "{error}");
+}
+
+#[test]
+fn cold_functions_are_listed_from_source() {
+    let text = "
+/// Builds an error.
+#[cold_sink]
+pub fn cold_marked() {}
+pub fn cold_unmarked() {}
+fn probe_cold_nested() {}
+fn scold_other() {}
+#[test]
+// Not production code.
+fn cold_test() {}
+";
+    assert_eq!(
+        syntax::cold_functions(&source("cold_names", text)).expect("scan"),
+        ["cold_marked", "cold_unmarked", "probe_cold_nested"]
+    );
+}
+
+#[test]
 fn misplaced_sections_are_rejected() {
     symbols(VALUE, &format!(".text.{VALUE}"))
         .check_hot_section(VALUE)
@@ -109,13 +145,13 @@ fn misplaced_sections_are_rejected() {
         .check_hot_section(VALUE)
         .expect_err("cold section");
     symbols("cold_path_fn", ".text.unlikely.cold_path_fn")
-        .check_cold_sections()
+        .check_cold_sections(&[])
         .expect("cold section");
     symbols("cold_path_fn", ".text.cold_path_fn")
-        .check_cold_sections()
+        .check_cold_sections(&[])
         .expect_err("hot section");
     symbols(VALUE, ".text")
-        .check_cold_sections()
+        .check_cold_sections(&[])
         .expect_err("nothing to check");
 }
 
@@ -169,18 +205,19 @@ fn costly_ir_is_rejected() {
 #[test]
 fn lost_guard_weights_are_rejected() {
     let signature = format!("i8 @{GUARDED}(ptr %slab)");
-    let guards =
-        "  br i1 %x, label %a, label %b, !prof !10\n  br i1 %y, label %a, label %b, !prof !10";
+    let guards = ["%x", "%y", "%z"]
+        .map(|flag| format!("  br i1 {flag}, label %a, label %b, !prof !10"))
+        .join("\n");
     let ir = |weights: &str| {
         format!(
             "{}!10 = !{{!\"branch_weights\", {weights}}}\n",
-            definition(&signature, guards)
+            definition(&signature, &guards)
         )
     };
     check_ir(&ir("!\"expected\", i32 2000, i32 1"), probe(GUARDED)).expect("weighted guards");
     check_ir(&ir("i32 1, i32 1"), probe(GUARDED)).expect_err("even odds carry no direction");
-    let unweighted = guards.replace(", !prof !10", "");
-    check_ir(&definition(&signature, &unweighted), probe(GUARDED)).expect_err("no weights");
+    let one_lost = ir("!\"expected\", i32 2000, i32 1").replacen(", !prof !10", "", 1);
+    check_ir(&one_lost, probe(GUARDED)).expect_err("one guard lost its weights");
 }
 
 #[test]

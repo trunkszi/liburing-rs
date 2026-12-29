@@ -5,7 +5,7 @@ use xtask::{
     probes::PROBES,
     tier2::{
         gem5::{loop_block, verify_budgets},
-        pmu::parse_report,
+        pmu::{measure, parse_report},
     },
 };
 
@@ -25,6 +25,7 @@ fn point(operations: u64) -> Gem5Point {
             commit_squashed_insts: 200.0,
             has_mem_order: true,
             has_rename_slots: true,
+            has_structure: true,
             cpu_prefix: "system.cpu".to_owned(),
             ..Gem5Counters::default()
         },
@@ -48,7 +49,7 @@ fn linear_simulation_passes() {
 
 #[test]
 fn simulation_budget_violations_are_rejected() {
-    let cases: [(&str, Mutation); 5] = [
+    let cases: [(&str, Mutation); 6] = [
         ("cycles per interval drift", |points| {
             points[2].counters.num_cycles *= 1.05
         }),
@@ -63,6 +64,11 @@ fn simulation_budget_violations_are_rejected() {
         }),
         ("no memory-order counter", |points| {
             points[0].counters.has_mem_order = false
+        }),
+        ("no misprediction counter", |points| {
+            for point in points {
+                point.counters.has_structure = false;
+            }
         }),
     ];
     for (reason, edit) in cases {
@@ -149,4 +155,45 @@ fn pmu_budget_violations_are_rejected() {
         let error = core.check_budgets().expect_err(reason);
         assert!(error.to_string().contains(reason), "{reason}: {error}");
     }
+}
+
+#[test]
+fn failed_attempts_are_logged() {
+    let run = |failures: u32| {
+        let (mut core, mut calls, mut log) = (10, 0, Vec::new());
+        let result = measure(
+            "probe",
+            || {
+                core += 1;
+                Ok(core)
+            },
+            |_| {
+                calls += 1;
+                if calls <= failures {
+                    Err(xtask::Error::Gate(format!("[pmu] reason {calls}")))
+                } else {
+                    Ok(calls)
+                }
+            },
+            &mut log,
+        );
+        (result, String::from_utf8(log).expect("text log"))
+    };
+    let (result, log) = run(2);
+    assert_eq!(result.expect("third attempt is clean"), (13, 3));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "pmu core 11 probe: attempt 1/3 failed: [pmu] reason 1",
+            "pmu core 12 probe: attempt 2/3 failed: [pmu] reason 2",
+        ]
+    );
+    let (result, log) = run(3);
+    let error = result.expect_err("every attempt failed").to_string();
+    assert!(
+        error.contains("core 13 probe: attempt 3/3 failed") && error.contains("reason 3"),
+        "{error}"
+    );
+    assert_eq!(log.lines().count(), 2);
 }

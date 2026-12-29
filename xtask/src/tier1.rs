@@ -90,7 +90,9 @@ fn inspect(checks: &[Check], build: &AuditBuild, tools: &Toolchain, isa: &str) -
     }
     if checks.contains(&Check::Asm) {
         let library = Object::load(tools, &build.library(isa)?.object)?;
-        let cold = object.check_cold_sections()? + library.check_cold_sections()?;
+        let expected = |path: &str| syntax::cold_functions(&build.root().join(path));
+        let cold = object.check_cold_sections(&expected("xtask/src/probes.rs")?)?
+            + library.check_cold_sections(&expected("crates/liburing/src")?)?;
         println!(
             "asm {isa}: {} hot probes and {cold} cold symbols",
             PROBES.len()

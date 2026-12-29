@@ -1,6 +1,6 @@
 //! Pinned-core measurements from AMDuProfPcm.
 
-use std::{path::Path, process::Command, time::Duration};
+use std::{io::Write, path::Path, process::Command, time::Duration};
 
 use uarch_audit::{hardware::TmaReport, process};
 
@@ -46,7 +46,12 @@ pub fn run(probes: &[&Probe], iterations: u64, core: Option<u32>) -> Result<()> 
     for probe in probes {
         check_native(&guest, probe, CHECKSUM_ITERATIONS)?;
         let csv = reports.join(format!("{}.csv", probe.name));
-        let (core, counters) = measure(&profiler, &guest, probe, iterations, core, &csv)?;
+        let (core, counters) = measure(
+            probe.name,
+            || core.map_or_else(quietest_core, Ok),
+            |core| profile(&profiler, &guest, probe, iterations, core, &csv),
+            &mut std::io::stdout(),
+        )?;
         let slots = counters.slots;
         println!(
             "pmu core {core} {}: {:.2} cycles/op, {:.2} insts/op, {:.5} branch misses/op, \
@@ -64,31 +69,40 @@ pub fn run(probes: &[&Probe], iterations: u64, core: Option<u32>) -> Result<()> 
     Ok(())
 }
 
-/// Runs the guest under the profiler, again on another core after a failed run.
+/// Runs one measurement, again on a newly picked core after a failed attempt.
 ///
 /// Other work on the core only adds misses and stalls, so one clean run proves
-/// the budget while a real regression fails every attempt.
-fn measure(
-    profiler: &Path,
-    guest: &Path,
-    probe: &Probe,
-    iterations: u64,
-    pinned: Option<u32>,
-    csv: &Path,
-) -> Result<(u32, CoreReport)> {
+/// the budget while a real regression fails every attempt. Each attempt that is
+/// followed by another one is written to `log` with its core and reason.
+///
+/// # Errors
+///
+/// Returns the reason of the last attempt, or a failure to pick a core.
+pub fn measure<T>(
+    name: &str,
+    mut pick_core: impl FnMut() -> Result<u32>,
+    mut run: impl FnMut(u32) -> Result<T>,
+    log: &mut impl Write,
+) -> Result<(u32, T)> {
     let mut attempt = 1;
     loop {
-        let core = pinned.map_or_else(quietest_core, Ok)?;
-        match profile(profiler, guest, probe, iterations, core, csv) {
+        let core = pick_core()?;
+        match run(core) {
             Ok(report) => return Ok((core, report)),
-            Err(error) if attempt == ATTEMPTS => {
-                return Err(failure(
-                    "pmu",
-                    format!("{} on core {core}: {error}", probe.name),
-                ));
+            Err(error) => {
+                if attempt == ATTEMPTS {
+                    return Err(failure(
+                        "pmu",
+                        format!("core {core} {name}: attempt {attempt}/{ATTEMPTS} failed: {error}"),
+                    ));
+                }
+                writeln!(
+                    log,
+                    "pmu core {core} {name}: attempt {attempt}/{ATTEMPTS} failed: {error}"
+                )?;
             }
-            Err(_) => attempt += 1,
         }
+        attempt += 1;
     }
 }
 

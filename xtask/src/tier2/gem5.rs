@@ -178,6 +178,10 @@ pub fn verify_budgets(points: &[Gem5Point; 3], probe: &Probe, slot_width: u64) -
     if points.iter().any(|point| !point.counters.has_mem_order) {
         return Err(reject("no memory-order counter".to_owned()));
     }
+    // With the memory-order counter present, this flag tracks the other one.
+    if points.iter().any(|point| !point.counters.has_structure) {
+        return Err(reject("no misprediction counter".to_owned()));
+    }
     let first = interval(low, middle).map_err(reject)?;
     let second = interval(middle, high).map_err(reject)?;
     for (name, before, after) in [
@@ -254,7 +258,6 @@ fn interval(low: &Gem5Point, high: &Gem5Point) -> std::result::Result<Gem5Counte
     }
     // The simulator omits a counter that stayed zero, which reads as zero here.
     base.has_mshr = after.has_mshr;
-    base.has_structure = after.has_structure;
     diff_gem5_counters(after, &base)
 }
 

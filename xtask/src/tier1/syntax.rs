@@ -52,6 +52,36 @@ rule:
   has: { field: macro, regex: '(^|::)(asm|global_asm|naked_asm)$' }
 "#;
 
+/// Captures each function that names itself cold; tests are not production code.
+const COLD_FUNCTIONS: &str = r#"
+id: cold-function
+language: rust
+severity: warning
+message: $NAME
+rule:
+  kind: function_item
+  has: { field: name, pattern: $NAME, regex: (^|_)cold_ }
+  not:
+    follows:
+      kind: attribute_item
+      regex: ^#\[test\]$
+      stopBy: { not: { any: [{ kind: attribute_item }, { kind: line_comment }] } }
+"#;
+
+/// Lists the `cold_*` functions defined in a source file or directory.
+///
+/// # Errors
+///
+/// Fails when `ast-grep` is unavailable.
+pub fn cold_functions(sources: &Path) -> Result<Vec<String>> {
+    let findings = scan(COLD_FUNCTIONS, sources)?;
+    Ok(findings
+        .lines()
+        .filter_map(|line| line.rsplit_once(": "))
+        .map(|(_, name)| name.trim().to_owned())
+        .collect())
+}
+
 /// Scans every Rust file below `directory` and returns how many were scanned.
 ///
 /// # Errors
@@ -66,7 +96,16 @@ pub fn check(directory: &Path) -> Result<usize> {
             format!("no Rust sources in {}", directory.display()),
         ));
     }
-    let findings = process::text(
+    let findings = scan(RULES, directory)?;
+    if findings.trim().is_empty() {
+        Ok(files)
+    } else {
+        Err(failure("syntax", findings.trim_end()))
+    }
+}
+
+fn scan(rules: &str, sources: &Path) -> Result<String> {
+    process::text(
         Command::new("ast-grep")
             .args([
                 "scan",
@@ -74,14 +113,9 @@ pub fn check(directory: &Path) -> Result<usize> {
                 "--color=never",
                 "--no-ignore=hidden",
             ])
-            .args(["--inline-rules", RULES])
-            .arg(directory),
-    )?;
-    if findings.trim().is_empty() {
-        Ok(files)
-    } else {
-        Err(failure("syntax", findings.trim_end()))
-    }
+            .args(["--inline-rules", rules])
+            .arg(sources),
+    )
 }
 
 fn count_sources(directory: &Path) -> Result<usize> {

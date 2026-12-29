@@ -206,10 +206,26 @@ impl Object {
 
     /// Checks every function named `cold_*` and returns how many were found.
     ///
+    /// `expected` lists the functions that the source defines. One without a
+    /// symbol was inlined, so its code sits in its callers.
+    ///
     /// # Errors
     ///
-    /// Rejects a cold function outside `.text.unlikely` and an object without any.
-    pub fn check_cold_sections(&self) -> Result<usize> {
+    /// Rejects an expected function without a symbol, a cold function outside
+    /// `.text.unlikely` and an object without any.
+    pub fn check_cold_sections(&self, expected: &[String]) -> Result<usize> {
+        for name in expected {
+            // Mangled names prefix each path segment with its length.
+            let segment = format!("{}{name}", name.len());
+            if !self.symbols.iter().any(|symbol| {
+                symbol.is_function && (symbol.name == *name || symbol.name.contains(&segment))
+            }) {
+                return Err(failure(
+                    "asm",
+                    format!("{name}: cold function was inlined or removed"),
+                ));
+            }
+        }
         let mut found = 0;
         for symbol in self
             .symbols
@@ -289,7 +305,7 @@ pub fn check_abi(ir: &str, probe: &Probe) -> Result<()> {
 /// # Errors
 ///
 /// Rejects integer division, calls other than LLVM intrinsics, branches in a
-/// branchless probe, and guards that lost their expected direction.
+/// branchless probe, and too few guards whose weights mark one side as rare.
 pub fn check_ir(ir: &str, probe: &Probe) -> Result<()> {
     let (_, body) = function(ir, probe.name)?;
     let mut weighted = 0;
