@@ -77,7 +77,8 @@ def test_miri_jobs_cover_both_layers(seeds):
         assert ("-Zmiri-tree-borrows" in flags) == name.startswith("tree")
         assert "--locked" in command
         if name.endswith("internal"):
-            assert "--lib" in command and "buffer_ring::recovery::" in command
+            assert "--lib" in command
+            assert command[-2:] == ["buffer_ring::", "fixed_buffers::"]
         else:
             assert "qual-ub-dma" in command and "--tests" in command
 
@@ -98,3 +99,44 @@ def test_dma_evidence(monkeypatch, tmp_path, code, timeout, changes, status, exp
 
     monkeypatch.setattr(ledger.RunContext, "run", run)
     assert dma.check_probe(context(tmp_path), dma.NEG)["status"] == expected
+
+
+@pytest.mark.parametrize("missing", ["sometimes", "empty", "partial", "crash", "timeout"])
+def test_positive_model_verdicts(monkeypatch, tmp_path, missing):
+    def run(self, command, name, timeout_s, env=None):
+        if command[0] == "herd7":
+            if Path(command[1]).stem == model.NEG or missing == "sometimes":
+                return result("Observation sq Sometimes 1 2")
+            return result("Observation sq Never 0 2")
+        if name == model.NEG:
+            return result("test neg_missing_sq_release_loom - should panic ... ok\n" + summary(1))
+        count = {"empty": 0, "partial": 4}.get(missing, 5)
+        return result(summary(count), -9 if missing == "crash" else 0, missing == "timeout")
+
+    monkeypatch.setattr(model.shutil, "which", lambda _: "herd7")
+    monkeypatch.setattr(ledger.RunContext, "run", run)
+    rows = model.run_suite(context(tmp_path))
+    herd = [row["status"] for row in rows if row["case_id"].startswith("herd7_")]
+    assert herd == ["FAIL" if missing == "sometimes" else "PASS"] * 10
+    loom = next(row for row in rows if row["case_id"] == model.LOOM)
+    assert loom["status"] == ("PASS" if missing == "sometimes" else "FAIL")
+
+
+@pytest.mark.parametrize("fault", ["empty", "crash", "timeout", "no_storage", "no_pool", None])
+def test_borrow_verdict_requires_every_job(monkeypatch, tmp_path, fault):
+    def run(self, command, name, timeout_s, env):
+        if name.endswith("_public"):
+            return result(summary(3) * 2)
+        inject = fault if name == "tree_internal" else None
+        storage = "test buffer_ring::storage::tests::descriptor_tail_survives_wraparound ... ok\n"
+        pool = ("test fixed_buffers::unit_lifecycle_scenario::"
+                "cancelled_buffer_waits_for_target_completion ... ok\n")
+        if inject == "empty":
+            return result(summary(0) * 2)
+        output = ("" if inject == "no_storage" else storage) + ("" if inject == "no_pool" else pool)
+        return result((output + summary(23)) * 2, 1 if inject == "crash" else 0, inject == "timeout")
+
+    monkeypatch.setattr(ledger.RunContext, "run", run)
+    row = dma.check_borrows(context(tmp_path))
+    assert row["status"] == ("FAIL" if fault else "PASS")
+    assert len(row["metrics"]["logs"]) == 4

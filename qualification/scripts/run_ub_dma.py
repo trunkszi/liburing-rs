@@ -7,9 +7,10 @@ import ledger
 SUITE_NAME = "ub_dma"
 BORROWS = "ub_static_borrows_or_san"
 NEG = "neg_early_release_on_cancel"
-PURE = ["buffer_ring::recovery::",
-        "fixed_buffers::unit_lifecycle_scenario::cancelled_buffer_waits_for_target_completion",
-        "fixed_buffers::unit_lifecycle_scenario::completion_returns_bytes_then_recycles_once"]
+PURE = ["buffer_ring::", "fixed_buffers::"]
+# A renamed module can silently drop one filter while the other still runs.
+REQUIRED_INTERNAL = ("buffer_ring::storage::tests::descriptor_tail_survives_wraparound",
+                     "fixed_buffers::unit_lifecycle_scenario::cancelled_buffer_waits_for_target_completion")
 
 
 def miri_jobs(seeds):
@@ -21,8 +22,10 @@ def miri_jobs(seeds):
             "--manifest-path", "../Cargo.toml", "-p", "liburing", "--lib", "--", *PURE], env
 
 
-def passed(result, seeds):
+def passed(result, seeds, required=()):
     if result.timed_out or result.returncode:
+        return 0
+    if any(result.stdout.splitlines().count(f"test {name} ... ok") != seeds for name in required):
         return 0
     # Cargo also starts empty lib and bin test harnesses with --tests.
     counts = [int(n) for n in re.findall(
@@ -38,7 +41,8 @@ def check_borrows(ctx):
         remaining = budget["timeout_s"] - (time.monotonic() - started)
         result = ctx.run(command, name, max(0, remaining), env)
         metrics["logs"].append(result.log_path)
-        metrics[name] = passed(result, budget["seeds"])
+        required = REQUIRED_INTERNAL if name.endswith("_internal") else ()
+        metrics[name] = passed(result, budget["seeds"], required)
         metrics["passed"] += metrics[name]
         if not metrics[name]:
             metrics["reason"] = f"{name}: failed or incomplete Miri run"
