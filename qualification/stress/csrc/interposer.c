@@ -8,9 +8,9 @@
  *   QUAL_INJECT_OP            io_uring_setup, io_uring_enter, io_uring_register, mmap or fcntl
  *   QUAL_INJECT_AT            fail the Nth matching call, counted from 1 (default 1)
  *   QUAL_INJECT_ERRNO         errno the failed call reports, 1 to 4095 (required with an op)
- *   QUAL_INJECT_HIT_FILE      receives "hits=<N>"; 0 means that the injection never happened
+ *   QUAL_INJECT_HIT_FILE      holds "hits=<N>" from the start; 0 means that no call has failed yet
  *   QUAL_INJECT_MMAP_FD_ONLY  1 leaves mappings without a file descriptor uncounted and unfailed
- *   QUAL_SYSCALL_COUNT_FILE   receives the per-call totals as JSON at exit
+ *   QUAL_SYSCALL_COUNT_FILE   receives the per-call totals as JSON at exit and is empty until then
  *
  * Load the library into the measured program itself, never into a launcher such as taskset: the
  * filter survives execve and the handler does not, so the next program dies at its first mmap.
@@ -134,7 +134,7 @@ static size_t append_number(char *out, size_t used, uint64_t value)
     return used;
 }
 
-/* Runs inside the signal handler: raw calls only, so errno and libc locks stay untouched. */
+/* Also runs inside the signal handler: raw calls only, so errno and libc locks stay untouched. */
 static int replace_file(const char *path, const char *text, size_t length)
 {
     long fd = qual_forward_syscall(SYS_openat, AT_FDCWD, (long)path,
@@ -321,7 +321,19 @@ static void read_injection(const char *name)
         (long)number_setting(error, 4095, "QUAL_INJECT_ERRNO must be between 1 and 4095");
     state.inject_at =
         at == NULL ? 1 : number_setting(at, UINT64_MAX, "QUAL_INJECT_AT must be positive");
-    state.hit_path = setting("QUAL_INJECT_HIT_FILE");
+}
+
+/*
+ * A program that ends without running destructors never writes its results. Files left by an
+ * earlier run would then pass for them. An empty count file is not JSON, so nobody can mistake it
+ * for zero calls.
+ */
+static void discard_old_results(void)
+{
+    if (state.hit_path != NULL && !write_hits(0))
+        reject("cannot reset QUAL_INJECT_HIT_FILE");
+    if (state.count_path != NULL && !replace_file(state.count_path, "", 0))
+        reject("cannot reset QUAL_SYSCALL_COUNT_FILE");
 }
 
 static __attribute__((constructor)) void start(void)
@@ -332,6 +344,8 @@ static __attribute__((constructor)) void start(void)
     state.count_path = setting("QUAL_SYSCALL_COUNT_FILE");
     if (inject == NULL && state.count_path == NULL)
         return;
+    state.hit_path = setting("QUAL_INJECT_HIT_FILE");
+    discard_old_results();
     if (inject != NULL)
         read_injection(inject);
     if (fd_only != NULL && strcmp(fd_only, "0") != 0 && strcmp(fd_only, "1") != 0)

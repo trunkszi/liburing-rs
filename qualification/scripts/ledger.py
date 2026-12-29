@@ -368,13 +368,25 @@ class RunContext:
         return row
 
     def rows_from_outcomes(self, path: Path, result: CommandResult) -> list[dict]:
-        """Complete the outcomes that a native probe wrote while it ran as `result`."""
+        """Complete the outcomes that a native probe wrote while it ran as `result`.
+
+        A probe must exit with 0. After any other ending every outcome counts as FAIL: a crash or
+        a leak found at exit can invalidate what the probe reported earlier.
+        """
         fields = {"engine", "case_id", "status", "elapsed_ms", "metrics"}
+        failure = None
+        if result.timed_out:
+            failure = "timed out"
+        elif result.returncode != 0:
+            failure = f"exited with {result.returncode}"
         rows = []
         for number, line in enumerate(path.read_text().splitlines(), 1):
             outcome = json.loads(line)
             if not isinstance(outcome, dict) or set(outcome) != fields:
                 raise ContractError(f"{path.name}:{number} is not a probe outcome")
+            if failure and outcome["status"] != "FAIL":
+                reason = f"the probe {failure} after it reported {outcome['status']}"
+                outcome.update(status="FAIL", metrics={**outcome["metrics"], "reason": reason})
             rows.append(self.row(result=result, **outcome))
         return rows
 
@@ -398,8 +410,8 @@ def replace_file(path: Path, text: str) -> None:
 
 
 def _git(*arguments: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), *arguments], check=True, text=True,
-                          stdout=subprocess.PIPE).stdout.strip()
+    return subprocess.run(["git", "-C", str(ROOT), *arguments], check=True, env=child_env(),
+                          text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
 def _collect(runners: Mapping[str, SuiteRunner],
@@ -422,13 +434,13 @@ def _collect(runners: Mapping[str, SuiteRunner],
 def execute(runners: Mapping[str, SuiteRunner], mode: str, out_dir: Path, strict_tools: bool,
             prepare: bool = False) -> int:
     """Run the suites, publish results.jsonl and summary.json, and return the exit code."""
-    verify_specs()
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     with host_lock():
         # A run that dies early must not leave an earlier verdict behind.
         for name in RESULT_FILES:
             (out_dir / name).unlink(missing_ok=True)
+        verify_specs()
         if prepare:
             replace_file(out_dir / "host.json",
                          json.dumps(prepare_host.inspect_host(), indent=2) + "\n")
