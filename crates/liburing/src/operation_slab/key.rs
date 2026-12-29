@@ -25,18 +25,16 @@ bitword! {
 
 impl OperationKey {
     #[hot_inline]
-    pub(super) const fn pack(slot: u32, generation: u32) -> Self {
+    pub(super) const fn pack(slot: u32, generation: NonZeroU32) -> Self {
         let raw = KeyWord::new(0)
             .patch(
                 uarch::bits::BitPatch::EMPTY
                     .with_field(KeyWord::SLOT, (slot as u64) & SLOT_MASK)
-                    .with_field(KeyWord::GENERATION, generation as u64),
+                    .with_field(KeyWord::GENERATION, generation.get() as u64),
             )
             .raw();
-        match NonZeroU64::new(raw) {
-            Some(value) => Self(value),
-            None => unreachable!(),
-        }
+        // SAFETY: Bits 24..=55 retain all 32 bits of the nonzero generation.
+        Self(unsafe { NonZeroU64::new_unchecked(raw) })
     }
 
     /// Returns the payload suitable for an operation identifier.
@@ -65,10 +63,8 @@ impl OperationKey {
         {
             return Err(UringError::InvalidPayload(payload.0));
         }
-        match NonZeroU64::new(payload.0) {
-            Some(value) => Ok(Self(value)),
-            None => Err(UringError::InvalidPayload(0)),
-        }
+        // SAFETY: The generation check above excludes an all-zero payload.
+        Ok(Self(unsafe { NonZeroU64::new_unchecked(payload.0) }))
     }
 
     /// Returns the fixed-capacity table index.

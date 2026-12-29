@@ -5,7 +5,7 @@
 //! Dropping a slab deliberately retains metadata for live operations, because a
 //! metadata destructor may otherwise recycle memory still visible to the kernel.
 
-use core::mem::MaybeUninit;
+use core::{mem::MaybeUninit, num::NonZeroU32};
 
 use uarch::prelude::{bitword, cold_path, cold_sink, hot_inline, patch, pattern};
 
@@ -114,6 +114,17 @@ impl SlotHeader {
     #[hot_inline]
     fn occupied(self) -> bool {
         self.matches(pattern!(SlotHeader { OCCUPIED & !RETIRED }))
+    }
+
+    #[hot_inline]
+    fn occupied_key(self, index: usize) -> Option<OperationKey> {
+        if !self.occupied() {
+            return None;
+        }
+        // SAFETY: insert_with publishes OCCUPIED only after storing a nonzero
+        // generation, which stays unchanged until the slot is recycled.
+        let generation = unsafe { NonZeroU32::new_unchecked(self.get(Self::GENERATION)) };
+        Some(OperationKey::pack(index as u32, generation))
     }
 
     #[hot_inline]
@@ -252,14 +263,13 @@ impl<Meta> OperationSlab<Meta> {
             cold_path();
             return Err(UringError::SqRingFull);
         };
-        let generation = header
-            .get(SlotHeader::GENERATION)
-            .checked_add(1)
+        // Incrementing by one produces zero exactly on overflow.
+        let generation = NonZeroU32::new(header.get(SlotHeader::GENERATION).wrapping_add(1))
             .ok_or(UringError::SqRingFull)?;
         self.free_head = header.get(SlotHeader::NEXT_FREE);
         *header = header.patch(
             uarch::bits::BitPatch::EMPTY
-                .with_field(SlotHeader::GENERATION, generation as u64)
+                .with_field(SlotHeader::GENERATION, generation.get() as u64)
                 .with_field(SlotHeader::NEXT_FREE, NONE_FREE as u64),
         );
         let key = OperationKey::pack(index, generation);
@@ -479,11 +489,7 @@ impl<Meta> OperationSlab<Meta> {
     /// A metadata value's destructor may panic.
     pub unsafe fn retire_after_ring_close(&mut self) {
         for index in (0..self.headers.len()).rev() {
-            if self.headers[index].occupied() {
-                let key = OperationKey::pack(
-                    index as u32,
-                    self.headers[index].get(SlotHeader::GENERATION),
-                );
+            if let Some(key) = self.headers[index].occupied_key(index) {
                 // Recycling clears occupancy before a potentially panicking destructor.
                 drop(self.recycle(key).1);
             }
@@ -502,10 +508,7 @@ impl<Meta> OperationSlab<Meta> {
             .iter()
             .enumerate()
             .filter_map(|(index, header)| {
-                if !header.occupied() {
-                    return None;
-                }
-                let key = OperationKey::pack(index as u32, header.get(SlotHeader::GENERATION));
+                let key = header.occupied_key(index)?;
                 // SAFETY: Occupied headers identify initialized entries; the slab is
                 // shared-borrowed.
                 Some((key, unsafe { self.metas[index].assume_init_ref() }))
