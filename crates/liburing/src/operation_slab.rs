@@ -264,8 +264,11 @@ impl<Meta> OperationSlab<Meta> {
             return Err(UringError::SqRingFull);
         };
         // Incrementing by one produces zero exactly on overflow.
-        let generation = NonZeroU32::new(header.get(SlotHeader::GENERATION).wrapping_add(1))
-            .ok_or(UringError::SqRingFull)?;
+        let Some(generation) = NonZeroU32::new(header.get(SlotHeader::GENERATION).wrapping_add(1))
+        else {
+            cold_path();
+            return Err(UringError::SqRingFull);
+        };
         self.free_head = header.get(SlotHeader::NEXT_FREE);
         *header = header.patch(
             uarch::bits::BitPatch::EMPTY
