@@ -50,19 +50,26 @@ struct Options {
     #[arg(long)]
     out: PathBuf,
     /// Keep one ring descriptor open per cycle.
-    #[arg(long, conflicts_with = "neg_leak_mmap")]
+    #[arg(long, group = "leak")]
     neg_leak_fd: bool,
     /// Keep one ring mapping per cycle.
-    #[arg(long)]
+    #[arg(long, group = "leak")]
     neg_leak_mmap: bool,
+    /// Keep one page of ordinary memory mapped per cycle.
+    #[arg(long, group = "leak")]
+    neg_leak_anon: bool,
 }
 
 impl Options {
     const fn leak(&self) -> Option<Leak> {
-        match (self.neg_leak_fd, self.neg_leak_mmap) {
-            (true, _) => Some(Leak::RingDescriptor),
-            (_, true) => Some(Leak::RingMapping),
-            _ => None,
+        if self.neg_leak_fd {
+            Some(Leak::RingDescriptor)
+        } else if self.neg_leak_mmap {
+            Some(Leak::RingMapping)
+        } else if self.neg_leak_anon {
+            Some(Leak::AnonymousMapping)
+        } else {
+            None
         }
     }
 

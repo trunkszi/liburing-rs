@@ -223,6 +223,45 @@ def test_unsupported_iopoll_keeps_the_baseline(context, tmp_path, monkeypatch):
     assert ledger.reconcile(rows.values(), [case], "quick", True) == []
 
 
+@pytest.mark.parametrize("refusing", [{"liburing-rs"}, {"liburing-rs", "liburing-c"}, {"epoll"}])
+def test_lone_direct_io_refusal_fails(context, tmp_path, monkeypatch, refusing):
+    def answer(launch):
+        write_calls(launch)
+        if launch["options"]["--engine"] in refusing:
+            write_outcome(launch, "UNSUPPORTED_KERNEL_FEATURE", {"reason": "EINVAL"})
+        else:
+            write_outcome(launch)
+
+    FakeProbe(monkeypatch, answer)
+    rows = by_engine(run_paced.compare_engines(bench(context, tmp_path, "paced_direct_fixed_io")))
+    assert {name for name, row in rows.items() if row["status"] == "FAIL"} == refusing
+    assert {row["status"] for name, row in rows.items() if name not in refusing} == {"PASS"}
+    assert all("EINVAL" in rows[name]["metrics"]["reason"] for name in refusing)
+
+
+def test_shared_direct_io_refusal_is_accepted(context, tmp_path, monkeypatch):
+    FakeProbe(monkeypatch, lambda launch: (
+        write_outcome(launch, "UNSUPPORTED_KERNEL_FEATURE", {"reason": "no direct I/O"}),
+        write_calls(launch))[2:])
+    rows = run_paced.compare_engines(bench(context, tmp_path, "paced_direct_fixed_io"))
+    assert [row["status"] for row in rows] == ["UNSUPPORTED_KERNEL_FEATURE"] * 3
+    case = context.case("paced_direct_fixed_io")
+    assert ledger.reconcile(rows, [case], "quick", True) == []
+
+
+def test_unmatched_configuration_is_reported(context, tmp_path, monkeypatch):
+    def answer(launch):
+        extra = ({"unmatched_configuration": "no flag"}
+                 if launch["options"]["--engine"] == "liburing-c" else {})
+        write_outcome(launch, metrics=latency(**extra))
+        write_calls(launch)
+
+    FakeProbe(monkeypatch, answer)
+    rows = by_engine(run_paced.compare_engines(bench(context, tmp_path)))
+    assert rows["liburing-c"]["metrics"]["unmatched_configuration"] == "no flag"
+    assert "unmatched_configuration" not in rows["liburing-rs"]["metrics"]
+
+
 def test_disagreeing_legs_fail(context, tmp_path, monkeypatch):
     def answer(launch):
         write_calls(launch)
@@ -344,6 +383,7 @@ def test_unreadable_c2c_report_is_an_error(broken):
 @pytest.mark.parametrize(("report", "work", "reason"), [
     (C2C_REPORT.replace(":        155", ":          0"), {}, "no HITM"),
     (C2C_REPORT, {"request_address": 0x1000, "answer_address": 0x2000}, "missed the load"),
+    (C2C_REPORT, {"request_address": 0x1000}, "no HITM on the request word"),
     (C2C_REPORT.replace("                 0x0     0", "                0x3c     0"), {},
      "false sharing"),
     # The second line of an isolated word belongs to it as well.
@@ -419,8 +459,8 @@ def test_soak_without_outcome_fails(context, tmp_path, monkeypatch):
     assert "Error: cycle 0" in row["metrics"]["reason"]
 
 
-@pytest.mark.parametrize("missed", [None, "fd", "mmap"])
-def test_soak_suite_needs_both_leaks_caught(context, monkeypatch, missed):
+@pytest.mark.parametrize("missed", [None, "fd", "mmap", "anon"])
+def test_soak_suite_needs_every_leak_caught(context, monkeypatch, missed):
     def answer(launch):
         if "mixed_soak" not in launch["arguments"][0]:
             return None

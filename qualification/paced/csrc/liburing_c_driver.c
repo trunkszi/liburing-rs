@@ -6,6 +6,7 @@
  */
 #include <errno.h>
 #include <liburing.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,9 @@ enum { REAP_BATCH = 64, RECEIVE_GROUP = 1 };
 
 /* liburing 2.5 predates the futex operations, so their kernel ABI is spelled out here. */
 enum { OP_FUTEX_WAIT = 51, OP_FUTEX_WAKE = 52, FUTEX2_PRIVATE_U32 = 0x82 };
+
+/* So does the flag that keeps a wait out of the iowait statistics and their cpufreq boost. */
+enum { FEATURE_NO_IOWAIT = 1 << 17, ENTER_NO_IOWAIT = 1 << 7 };
 
 #define SEND_TAG (UINT64_C(1) << 32)
 #define RECEIVE_TAG (UINT64_C(2) << 32)
@@ -71,10 +75,14 @@ void qual_c_close(struct qual_c_ring *driver)
     free(driver);
 }
 
-/* Uses the setup flags that the Rust runtime negotiates for the same mode. */
+/*
+ * Uses the setup flags that the Rust runtime prefers for the same mode, except NO_SQARRAY:
+ * liburing 2.5 always writes the submission index array, which such a ring does not have.
+ */
 int qual_c_open(unsigned entries, int mode, unsigned sq_cpu, struct qual_c_ring **out)
 {
-    struct io_uring_params params = {.flags = IORING_SETUP_SINGLE_ISSUER};
+    struct io_uring_params params = {.flags = IORING_SETUP_SINGLE_ISSUER |
+                                                IORING_SETUP_SUBMIT_ALL};
     struct qual_c_ring *driver = calloc(1, sizeof(*driver));
     int result;
 
@@ -91,7 +99,8 @@ int qual_c_open(unsigned entries, int mode, unsigned sq_cpu, struct qual_c_ring 
         params.sq_thread_idle = UINT32_MAX;
         break;
     case MODE_IOPOLL:
-        params.flags |= IORING_SETUP_IOPOLL;
+        params.flags |= IORING_SETUP_IOPOLL | IORING_SETUP_DEFER_TASKRUN |
+                        IORING_SETUP_TASKRUN_FLAG;
         break;
     }
     driver->mode = (enum ring_mode)mode;
@@ -319,6 +328,25 @@ int qual_c_stream_drive(struct qual_c_ring *driver, qual_c_received received, vo
     return result < 0 ? result : driver->open;
 }
 
+/*
+ * io_uring_submit_and_wait() with the enter flags and argument of the Rust runtime. The library
+ * function of liburing 2.5 cannot pass NO_IOWAIT.
+ */
+static int submit_and_wait(struct qual_c_ring *driver, unsigned count)
+{
+    struct io_uring_sq *queue = &driver->ring.sq;
+    struct io_uring_getevents_arg argument = {.sigmask_sz = _NSIG / 8};
+    unsigned flags = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG | IORING_ENTER_REGISTERED_RING;
+
+    if ((driver->ring.features & FEATURE_NO_IOWAIT) != 0)
+        flags |= ENTER_NO_IOWAIT;
+    queue->sqe_head = queue->sqe_tail;
+    io_uring_smp_store_release(queue->ktail, queue->sqe_tail);
+    return io_uring_enter2((unsigned)driver->ring.enter_ring_fd,
+                           queue->sqe_tail - io_uring_smp_load_acquire(queue->khead), count, flags,
+                           (sigset_t *)&argument, sizeof(argument));
+}
+
 static int stage_futex(struct qual_c_ring *driver, int opcode, uint32_t *word, uint64_t value)
 {
     struct io_uring_sqe *entry = io_uring_get_sqe(&driver->ring);
@@ -350,7 +378,7 @@ int qual_c_futex_turn(struct qual_c_ring *driver, uint32_t *wake, uint32_t *wait
             result = stage_futex(driver, OP_FUTEX_WAIT, wait, seen);
         pending++;
         while (result == 0 && pending != 0) {
-            result = io_uring_submit_and_wait(&driver->ring, pending);
+            result = submit_and_wait(driver, pending);
             if (result < 0 && result != -EINTR)
                 return result;
             result = 0;

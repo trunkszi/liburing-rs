@@ -16,6 +16,8 @@ NEGATIVE = "neg_ring_fd_or_mmap_leak"
 # Size of `IsolatedFutexWord`: two lines, because the L2 prefetcher fetches them in pairs.
 ISOLATED_BYTES = 128
 NEGATIVE_CYCLE_S = 0.1
+# A ring descriptor, a ring mapping and an ordinary mapping.
+LEAKS = ("fd", "mmap", "anon")
 
 
 # --- perf c2c ---------------------------------------------------------------------------------
@@ -90,8 +92,9 @@ def judge_contention(report: C2cReport, work: Mapping) -> str | None:
         return "the load did not run on both structures"
     if report.hitm == 0:
         return "perf sampled no HITM although two cores hand a word back and forth"
-    if not any(words.values()):
-        return "neither futex word is among the shared lines, so the profile missed the load"
+    unseen = [name for name, accesses in words.items() if not accesses]
+    if unseen:
+        return f"no HITM on the {' and '.join(unseen)} word, so the profile missed the load"
     for name, accesses in words.items():
         strays = sorted(offset for offset in accesses if offset != 0)
         if strays:
@@ -169,15 +172,14 @@ def run_mixed(ctx: ledger.RunContext, binary: Path, case_id: str, label: str,
                    {"reason": f"the probe {ending} without a usable outcome: {detail}"}, result)
 
 
-def merge_controls(descriptor: Mapping, mapping: Mapping) -> dict:
-    """The negative control holds only when the gate caught both kinds of leak."""
-    parts = {"descriptor": descriptor, "mapping": mapping}
+def merge_controls(parts: Mapping[str, dict]) -> dict:
+    """The negative control holds only when the gate caught every kind of leak."""
     missed = [f"{name}: {row['status']}: {row['metrics'].get('reason', '')}"
               for name, row in parts.items() if row["status"] != "NEG_CAUGHT"]
     metrics = {name: {**row["metrics"], "log": row["log_path"]} for name, row in parts.items()}
     if missed:
         metrics["reason"] = "; ".join(missed)
-    row = {**descriptor, "status": "FAIL" if missed else "NEG_CAUGHT", "metrics": metrics,
+    row = {**next(iter(parts.values())), "status": "FAIL" if missed else "NEG_CAUGHT", "metrics": metrics,
            "elapsed_ms": sum(part["elapsed_ms"] for part in parts.values())}
     ledger.validate_row(row)
     return row
@@ -198,9 +200,9 @@ def run_suite(ctx: ledger.RunContext) -> list[dict]:
                           ["--duration-s", budget["duration_s"],
                            "--teardown-every-s", budget["teardown_every_s"]]))
     short = ["--cycles", ctx.budget(NEGATIVE)["cycles"], "--teardown-every-s", NEGATIVE_CYCLE_S]
-    controls = [run_mixed(ctx, binaries["mixed_soak"], NEGATIVE, f"{NEGATIVE}-{kind}", cpus,
-                          [*short, f"--neg-leak-{kind}"]) for kind in ("fd", "mmap")]
-    rows.append(merge_controls(*controls))
+    rows.append(merge_controls({
+        kind: run_mixed(ctx, binaries["mixed_soak"], NEGATIVE, f"{NEGATIVE}-{kind}", cpus,
+                        [*short, f"--neg-leak-{kind}"]) for kind in LEAKS}))
     return rows
 
 

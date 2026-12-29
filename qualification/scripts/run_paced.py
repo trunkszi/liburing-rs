@@ -17,6 +17,8 @@ import prepare_host
 SUITE_NAME = "paced"
 NEGATIVE = "neg_paced_alloc_or_syscall"
 BASELINE = "liburing-c"
+# The file system allows direct reads to every engine or to none.
+SHARED_FEATURE = "paced_direct_fixed_io"
 PERCENTILES = ("p50_ns", "p99_ns", "p999_ns", "p9999_ns")
 # `io_uring_enter` is how a ring works, so it is reported but not forbidden.
 FORBIDDEN_CALLS = ("io_uring_setup", "io_uring_register", "mmap", "fcntl")
@@ -215,9 +217,26 @@ def compare_engines(bench: Bench) -> list[dict]:
         legs[engine].append(bench.leg(engine, f"leg{len(legs[engine]) + 1}"))
     counted = {engine: bench.leg(engine, "syscalls", counting=True) for engine in engines}
     comparable = all(leg.status == "PASS" for leg in legs.get(BASELINE, []))
-    return [_engine_row(bench, engine, legs[engine], counted[engine],
+    rows = [_engine_row(bench, engine, legs[engine], counted[engine],
                         legs[BASELINE] if comparable and engine != BASELINE else None)
             for engine in engines]
+    return reject_lone_refusals(rows) if bench.case_id == SHARED_FEATURE else rows
+
+
+def reject_lone_refusals(rows: list[dict]) -> list[dict]:
+    """Fail an engine that calls a feature unsupported while another engine used it."""
+    working = [row["engine"] for row in rows if row["status"] == "PASS"]
+    if not working:
+        return rows
+    judged = []
+    for row in rows:
+        if row["status"] == "UNSUPPORTED_KERNEL_FEATURE":
+            reason = (f"reported as unsupported although {' and '.join(working)} passed: "
+                      f"{row['metrics']['reason']}")
+            row = {**row, "status": "FAIL", "metrics": {**row["metrics"], "reason": reason}}
+            ledger.validate_row(row)
+        judged.append(row)
+    return judged
 
 
 def _engine_row(bench: Bench, engine: str, legs: list[Leg], counted: Leg,
@@ -251,6 +270,8 @@ def _engine_row(bench: Bench, engine: str, legs: list[Leg], counted: Leg,
         "legs": [{name: leg[name] for name in (*PERCENTILES, "max_ns", "throughput_ops_s")}
                  for leg in measured],
     }
+    if "unmatched_configuration" in measured[0]:
+        metrics["unmatched_configuration"] = measured[0]["unmatched_configuration"]
     direct = [leg["futex2_syscalls"] for leg in measured if "futex2_syscalls" in leg]
     if direct:
         metrics["futex2_syscalls"] = summarize(direct)

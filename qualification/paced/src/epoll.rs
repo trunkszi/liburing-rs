@@ -105,13 +105,10 @@ impl BlockingOperation for EventRoundTrip {
     }
 }
 
-#[repr(C, align(4096))]
-struct AlignedBlock([u8; blocks::BLOCK]);
-
 /// Synchronous direct reads of the same file.
 pub struct DirectPread {
     file: File,
-    buffer: Box<AlignedBlock>,
+    buffer: Box<blocks::AlignedBlock>,
 }
 
 impl DirectPread {
@@ -124,7 +121,7 @@ impl DirectPread {
                 .read(true)
                 .custom_flags(libc::O_DIRECT)
                 .open(path)?,
-            buffer: Box::new(AlignedBlock([0; blocks::BLOCK])),
+            buffer: Box::new(blocks::AlignedBlock([0; blocks::BLOCK])),
         })
     }
 }
