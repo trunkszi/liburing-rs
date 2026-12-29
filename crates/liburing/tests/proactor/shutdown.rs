@@ -36,15 +36,15 @@ fn global_cancel_survives_dispatch_failure() -> Result<()> {
         error,
         Err(UringError::InvalidConfig("dispatcher interrupted teardown"))
     );
-    assert!(proactor.shutdown_cancel_issued);
+    assert!(proactor.flags.test(Flags::SHUTDOWN_CANCEL_ISSUED));
     proactor.shutdown_with(&mut |cqe: Completion, _: &mut SubmissionContext<'_>| {
         assert_eq!(cqe.result, -libc::ECANCELED);
         completed += 1;
         Ok(())
     })?;
     assert_eq!(completed, 48);
-    assert!(proactor.shutdown_cancel_issued);
-    assert!(!proactor.cancel_armed);
+    assert!(proactor.flags.test(Flags::SHUTDOWN_CANCEL_ISSUED));
+    assert!(!proactor.flags.test(Flags::CANCEL_ARMED));
     assert!(proactor.is_idle());
     Ok(())
 }
@@ -99,10 +99,10 @@ fn shutdown_stall_retains_dma_for_retry() -> Result<()> {
             );
             assert_eq!(proactor.operation_count(), 1);
             assert_eq!(
-                proactor.shutdown_cancel_issued,
+                proactor.flags.test(Flags::SHUTDOWN_CANCEL_ISSUED),
                 mode.supports_cancellation()
             );
-            assert!(!proactor.cancel_armed);
+            assert!(!proactor.flags.test(Flags::CANCEL_ARMED));
             let resources = proactor
                 .resources
                 .as_ref()
@@ -123,7 +123,7 @@ fn shutdown_stall_retains_dma_for_retry() -> Result<()> {
         assert_eq!(operations.state(key)?, OperationState::InFlight);
         assert!(operations.complete(key, -libc::ECANCELED, 0)?);
         // No SQE was published, so this injected terminal transition safely releases the token.
-        operations.remove(key)?.release()?;
+        drop(operations.remove(key)?.complete_buffer()?);
         proactor.shutdown()?;
         assert!(proactor.ring.is_none());
     }
@@ -177,4 +177,40 @@ fn iopoll_shutdown_resubmits_pending_sq() -> Result<()> {
     assert_eq!(completed, 2);
     assert!(proactor.is_idle());
     Ok(())
+}
+
+#[test]
+fn rejected_cancel_returns_slot_and_buffer() -> Result<()> {
+    let mut ring = Proactor::new(ProactorConfig::default())?;
+    ring.configure_fixed_buffers(1, 64)?;
+    let key = ring.prepare_keyed_sqe_with(SubsystemId(3), |_| {})?;
+    let target = OperationId::pack(SubsystemId(3), key.payload());
+    // Keep a completed target visible to exercise rejection before retirement.
+    ring.staged.clear();
+    assert!(
+        ring.operations
+            .as_mut()
+            .ok_or(UringError::InvalidConfig("missing slab"))?
+            .complete(key, 0, 0)?
+    );
+    // SAFETY: The token belongs to this ring and never reaches the kernel.
+    let buffer = unsafe { ring.fixed_buffers()? }
+        .checkout()?
+        .into_in_flight();
+    let cancel = ring.prepare_keyed_buffer_sqe_with(SubsystemId(4), buffer, |sqe| {
+        // SAFETY: The control targets an existing key without borrowed kernel operands.
+        unsafe { crate::ops::net::prep_cancel(sqe, target, 0) };
+    });
+    assert!(matches!(cancel, Err(UringError::InvalidPayload(_))));
+    assert_eq!(ring.operation_count(), 1);
+    assert!(ring.staged.is_empty());
+    // SAFETY: Inspecting the available count creates no detached handle.
+    assert_eq!(unsafe { ring.fixed_buffers()? }.available(), 1);
+    drop(
+        ring.operations
+            .as_mut()
+            .ok_or(UringError::InvalidConfig("missing slab"))?
+            .remove(key)?,
+    );
+    ring.shutdown()
 }

@@ -5,16 +5,16 @@ use std::time::Instant;
 use super::*;
 use crate::backend::opcode;
 
-struct DispatchGuard<'a>(&'a mut bool);
+struct DispatchGuard<'a>(&'a mut Flags);
 impl<'a> DispatchGuard<'a> {
-    fn new(dispatching: &'a mut bool) -> Self {
-        *dispatching = true;
+    fn new(dispatching: &'a mut Flags) -> Self {
+        *dispatching = dispatching.patch(patch!(Flags { DISPATCHING: true }));
         Self(dispatching)
     }
 }
 impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
-        *self.0 = false;
+        *self.0 = self.0.patch(patch!(Flags { DISPATCHING: false }));
     }
 }
 
@@ -44,10 +44,12 @@ impl Proactor {
         if self.ring.is_none() {
             return Ok(());
         }
-        if self.dispatching {
+        if self.flags.test(Flags::DISPATCHING) {
             return Err(UringError::ReentrantDispatch);
         }
-        self.shutting_down = true;
+        self.flags = self.flags.patch(patch!(Flags {
+            SHUTTING_DOWN: true
+        }));
         while let Some(staged) = self.staged.pop_front() {
             let id = OperationId::from_raw(staged.sqe.user_data);
             if id.subsystem_id() == SubsystemId::INTERNAL {
@@ -60,13 +62,14 @@ impl Proactor {
                 .as_mut()
                 .ok_or(UringError::InvalidConfig("operation table is closed"))?;
             // SAFETY: This SQE never left the user-space staging queue.
-            let metadata = unsafe { operations.discard_unsubmitted(key) }?;
+            let mut metadata = unsafe { operations.discard_unsubmitted(key) }?;
             let original = metadata.original;
             if !metadata.keyed {
                 self.identities.remove(&original);
             }
             let selected_buffer_group = metadata.selected_buffer_group;
-            let release_res = metadata.release();
+            let mut completed_buffer = None;
+            let release_res = metadata.complete_buffer().map(|b| completed_buffer = b);
             let mut context = SubmissionContext {
                 owner_id: self.owner_id,
                 selected_buffer_group,
@@ -82,6 +85,8 @@ impl Proactor {
                     .as_ref()
                     .ok_or(UringError::InvalidConfig("resources are closed"))?,
                 pending_cancels: &mut self.pending_cancels,
+                completed_buffer,
+                current_key: metadata.keyed.then_some(key),
                 current_completion: None,
                 admission: OpcodeSet::for_mode(self.mode),
                 cancellable: self.mode.supports_cancellation(),
@@ -93,12 +98,13 @@ impl Proactor {
                 flags: 0,
             };
             context.current_completion = Some(completion);
-            let _guard = DispatchGuard::new(&mut self.dispatching);
+            let _guard = DispatchGuard::new(&mut self.flags);
             dispatcher.dispatch(completion, &mut context)?;
             release_res?;
         }
         self.submit()?;
-        let mut cancel_issued = self.shutdown_cancel_issued || self.cancel_armed;
+        let mut cancel_issued =
+            self.flags.test(Flags::SHUTDOWN_CANCEL_ISSUED) || self.flags.test(Flags::CANCEL_ARMED);
         let limit = self
             .config
             .shutdown_stall_timeout
@@ -116,8 +122,14 @@ impl Proactor {
                 self.submit()?;
             }
             let harvested = self.poll_completions(usize::MAX, dispatcher)?;
-            if self.operation_count() == 0 && !self.cancel_armed && self.pending_cancels == 0 {
+            if self.operation_count() == 0
+                && !self.flags.test(Flags::CANCEL_ARMED)
+                && self.pending_cancels == 0
+            {
                 // All target DMA and control requests retired before unregistering.
+                if let Some(pool) = self.resources.as_mut().and_then(|r| r.buffers.as_mut()) {
+                    pool.unregister()?;
+                }
                 drop(self.resources.take());
                 drop(self.operations.take());
                 self.unregister_ring_fd();
@@ -141,8 +153,10 @@ impl Proactor {
                 // SAFETY: This control entry holds no raw DMA operands; target
                 // metadata remains retained until its own final completion.
                 if unsafe { sq.push(&entry) }.is_ok() {
-                    self.cancel_armed = true;
-                    self.shutdown_cancel_issued = true;
+                    self.flags = self.flags.patch(patch!(Flags {
+                        CANCEL_ARMED: true,
+                        SHUTDOWN_CANCEL_ISSUED: true
+                    }));
                     cancel_issued = true;
                 }
                 drop(sq);
@@ -170,6 +184,19 @@ impl Proactor {
 impl Drop for Proactor {
     fn drop(&mut self) {
         let shutdown_failed = self.shutdown().is_err();
+        if shutdown_failed
+            && self.is_idle()
+            && self
+                .resources
+                .as_mut()
+                .and_then(|r| r.buffers.as_mut())
+                .is_some_and(|pool| pool.force_unregister_for_drop())
+        {
+            drop(self.resources.take());
+            drop(self.operations.take());
+            self.unregister_ring_fd();
+            return;
+        }
         self.unregister_ring_fd();
         if shutdown_failed {
             // Failure is not proof of target retirement. Retain DMA owners rather
@@ -195,30 +222,30 @@ mod regressions {
 
     #[test]
     fn guard_resets_after_errors_and_unwind() {
-        let mut dispatching = false;
+        let mut dispatching = Flags::new(0);
         let error = UringError::InvalidConfig("callback failed");
         let mut fail = || -> Result<()> {
             let guard = DispatchGuard::new(&mut dispatching);
-            assert!(*guard.0);
+            assert!(guard.0.test(Flags::DISPATCHING));
             Err(error)
         };
         let attempt = fail();
         assert_eq!(attempt, Err(error));
-        assert!(!dispatching);
+        assert!(!dispatching.test(Flags::DISPATCHING));
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let guard = DispatchGuard::new(&mut dispatching);
-            assert!(*guard.0);
+            assert!(guard.0.test(Flags::DISPATCHING));
             panic!("callback unwound");
         }));
         assert!(attempt.is_err());
-        assert!(!dispatching);
+        assert!(!dispatching.test(Flags::DISPATCHING));
     }
 
     #[test]
     fn dispatch_flag_blocks_nested_drive_calls() -> Result<()> {
         let mut proactor = Proactor::new(ProactorConfig::default())?;
         let mut discard = |_: Completion, _: &mut SubmissionContext<'_>| Ok(());
-        proactor.dispatching = true;
+        proactor.flags = proactor.flags.patch(patch!(Flags { DISPATCHING: true }));
         assert_eq!(proactor.submit(), Err(UringError::ReentrantDispatch));
         assert_eq!(
             proactor.tick(&mut discard),
@@ -236,7 +263,7 @@ mod regressions {
             proactor.shutdown_with(&mut discard),
             Err(UringError::ReentrantDispatch)
         );
-        proactor.dispatching = false;
+        proactor.flags = proactor.flags.patch(patch!(Flags { DISPATCHING: false }));
         proactor.shutdown()
     }
 
@@ -267,7 +294,7 @@ mod regressions {
             assert_eq!(proactor.shutdown(), Err(UringError::Wait(libc::ETIMEDOUT)));
             assert_eq!(proactor.registered_ring_offset, registered);
             assert!(proactor.ring.is_some());
-            assert!(!proactor.dispatching);
+            assert!(!proactor.flags.test(Flags::DISPATCHING));
             assert_eq!(proactor.operation_count(), 1);
         }
         let operations = proactor
@@ -275,7 +302,7 @@ mod regressions {
             .as_mut()
             .ok_or(UringError::InvalidConfig("missing operation table"))?;
         assert!(operations.complete(key, 0, 0)?);
-        operations.remove(key)?.release()?;
+        drop(operations.remove(key)?.complete_buffer()?);
         proactor.shutdown()?;
         assert!(!proactor.has_registered_ring_fd());
         assert!(proactor.ring.is_none());

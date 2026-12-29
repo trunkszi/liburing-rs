@@ -566,9 +566,9 @@ fn cancel_event_precedes_descriptor_retirement() -> Result<()> {
                         }
                         SocketEvent::Closed { socket: actual } => {
                             assert_eq!(actual, socket);
-                            // SAFETY: F_GETFD only queries the old descriptor number after
-                            // retirement.
-                            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+                            // SAFETY: The final callback retains its descriptor until delivery
+                            // succeeds.
+                            assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
                             events.push("closed");
                         }
                         _ => panic!("unexpected cancellation event"),
@@ -579,6 +579,8 @@ fn cancel_event_precedes_descriptor_retirement() -> Result<()> {
         )?;
     }
     assert_eq!(events, ["cancelled", "closed"]);
+    // SAFETY: F_GETFD only queries the descriptor after dispatch.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
     assert_eq!(io.socket_count(), 0);
     ring.shutdown()
 }
@@ -647,12 +649,20 @@ fn callback_failure_defers_closed_notification() -> Result<()> {
                     io.insert(replacement.into()),
                     Err(liburing::UringError::FixedFileSlotsExhausted)
                 );
+                assert_eq!(
+                    io.on_completion(cqe, context, |event| {
+                        assert!(matches!(event, SocketEvent::Closed { .. }));
+                        Err(failure)
+                    }),
+                    Err(failure)
+                );
+                assert_eq!(io.socket_count(), 1);
                 io.on_completion(cqe, context, |event| {
                     assert!(
                         matches!(event, SocketEvent::Closed { socket: actual } if actual == socket)
                     );
-                    // SAFETY: F_GETFD only queries the retired descriptor number.
-                    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+                    // SAFETY: The final callback retains its descriptor until delivery succeeds.
+                    assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
                     Ok(())
                 })?;
                 assert_eq!(io.socket_count(), 0);
@@ -667,6 +677,8 @@ fn callback_failure_defers_closed_notification() -> Result<()> {
             },
         )?;
     }
+    // SAFETY: F_GETFD only queries the descriptor after dispatch.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
     let (replacement, _) = UnixStream::pair()?;
     let replacement = io.insert(replacement.into())?;
     assert_ne!(replacement, socket);

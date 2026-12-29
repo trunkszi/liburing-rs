@@ -30,6 +30,13 @@ pub(super) struct AlignedBytes {
 }
 
 impl AlignedBytes {
+    pub(super) fn layout(len: usize, alignment: usize) -> Result<Layout> {
+        let page = crate::backend::mapping::page_size()?;
+        Layout::from_size_align(len, alignment.max(page))
+            .map(|layout| layout.pad_to_align())
+            .map_err(|_| UringError::syscalls("aligned_alloc", libc::EINVAL))
+    }
+
     /// Allocate `len` zeroed bytes aligned to a power-of-two `alignment`.
     ///
     /// # Errors
@@ -43,13 +50,7 @@ impl AlignedBytes {
         if len == 0 || !alignment.is_power_of_two() {
             return Err(UringError::syscalls("aligned_alloc", libc::EINVAL));
         }
-        let alignment = if len >= HUGE_PAGE_THRESHOLD {
-            alignment.max(DEFAULT_ALIGNMENT)
-        } else {
-            alignment
-        };
-        let layout = Layout::from_size_align(len, alignment)
-            .map_err(|_| UringError::syscalls("aligned_alloc", libc::EINVAL))?;
+        let layout = Self::layout(len, alignment)?;
         // SAFETY: `layout` has a non-zero size and a power-of-two alignment.
         // A null return is rejected below and is never dereferenced.
         let ptr = unsafe { alloc_zeroed(layout) };
@@ -59,7 +60,8 @@ impl AlignedBytes {
         if len >= HUGE_PAGE_THRESHOLD {
             // SAFETY: The allocation covers len live bytes at page alignment.
             // The stored layout retains the effective alignment for deallocation.
-            let _ = unsafe { libc::madvise(ptr.as_ptr().cast(), len, libc::MADV_HUGEPAGE) };
+            let _ =
+                unsafe { libc::madvise(ptr.as_ptr().cast(), layout.size(), libc::MADV_HUGEPAGE) };
         }
         Ok(Self { ptr, layout })
     }

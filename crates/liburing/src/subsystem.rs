@@ -116,10 +116,29 @@ pub struct SubmissionContext<'a> {
     pub(crate) identities: &'a mut crate::identity_map::IdentityMap,
     pub(crate) resources: &'a Resources,
     pub(crate) pending_cancels: &'a mut usize,
+    pub(crate) completed_buffer: Option<crate::fixed_buffers::FixedBufferHandle>,
+    pub(crate) current_key: Option<OperationKey>,
     pub(crate) current_completion: Option<Completion>,
 }
 
 impl SubmissionContext<'_> {
+    /// Takes ownership of the terminal buffer once. Unclaimed handles return
+    /// to their pool when this dispatch ends.
+    #[uarch::prelude::hot_inline]
+    pub fn take_completed_buffer(&mut self) -> Option<crate::fixed_buffers::FixedBufferHandle> {
+        self.completed_buffer.take()
+    }
+
+    /// Borrows the registered descriptor table during dispatch.
+    /// # Errors
+    /// Returns an error if no table was configured.
+    pub fn fixed_files(&self) -> Result<&crate::fixed_files::FixedFileTable> {
+        self.resources
+            .files
+            .as_ref()
+            .ok_or(UringError::InvalidConfig("fixed files are not configured"))
+    }
+
     /// Returns the process-unique Proactor owning this submission capability.
     /// # Errors
     /// Does not return errors.
@@ -161,7 +180,7 @@ impl SubmissionContext<'_> {
     /// # Panics
     /// Does not panic.
     pub fn cancel(&mut self, target: OperationId) -> Result<bool> {
-        let Some(&key) = self.identities.get(&target) else {
+        let Some(key) = crate::operation::resolve(target, self.identities, self.operations) else {
             return Ok(false);
         };
         self.cancel_key(key)
@@ -380,8 +399,8 @@ impl SubmissionContext<'_> {
     /// # Panics
     /// Does not panic.
     /// # Safety
-    /// Every derived handle must be released or retained in a tracked operation
-    /// before the proactor shuts down; handles must not outlive the kernel ring.
+    /// Only submit DMA tokens through this proactor or retain them until final
+    /// completion. Checked-out handles block explicit shutdown until returned.
     pub unsafe fn fixed_buffers(&self) -> Result<&FixedBufferPool> {
         self.resources
             .buffers

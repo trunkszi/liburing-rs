@@ -20,94 +20,8 @@ const MAX_CAPACITY: usize = SLOT_MASK as usize;
 /// The top 24-bit index is reserved as the free-list terminator.
 const NONE_FREE: u32 = 0x00FF_FFFF;
 
-/// A slot and a nonzero generation encoded into the 56-bit operation payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(transparent)]
-pub struct OperationKey(u64);
-
-// SAFETY: repr(transparent) over one unsigned scalar has no implicit padding.
-unsafe impl uarch::layout::NoPadding for OperationKey {}
-// SAFETY: This transparent scalar wrapper contributes exactly one native ABI leaf.
-unsafe impl uarch::layout::RegisterLeaf for OperationKey {
-    const LEAVES: u8 = 1;
-}
-const _: () = uarch::layout::assert_register_leaf::<OperationKey>();
-uarch::layout::assert_layout!(OperationKey, size = 8, align = 8);
-
-bitword! {
-    struct KeyWord(u64) {
-        [0..=23] SLOT: u32,
-        [24..=55] GENERATION: u32,
-    }
-}
-
-impl OperationKey {
-    #[hot_inline]
-    const fn pack(slot: u32, generation: u32) -> Self {
-        Self(
-            KeyWord::new(0)
-                .patch(
-                    uarch::bits::BitPatch::EMPTY
-                        .with_field(KeyWord::SLOT, (slot as u64) & SLOT_MASK)
-                        .with_field(KeyWord::GENERATION, generation as u64),
-                )
-                .raw(),
-        )
-    }
-
-    /// Returns the payload suitable for an operation identifier.
-    ///
-    /// # Errors
-    /// Does not return errors.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[hot_inline]
-    pub const fn payload(self) -> OperationPayload {
-        OperationPayload(self.0)
-    }
-
-    /// Validates the payload width and rejects the reserved zero generation.
-    ///
-    /// # Errors
-    /// Returns [`UringError::InvalidPayload`] for an invalid encoding.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[hot_inline]
-    pub const fn from_payload(payload: OperationPayload) -> Result<Self> {
-        if payload.0 > OperationPayload::MAX_RAW
-            || KeyWord::new(payload.0).get(KeyWord::GENERATION) == 0
-        {
-            return Err(UringError::InvalidPayload(payload.0));
-        }
-        Ok(Self(payload.0))
-    }
-
-    /// Returns the fixed-capacity table index.
-    ///
-    /// # Errors
-    /// Does not return errors.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[hot_inline]
-    pub const fn slot(self) -> usize {
-        KeyWord::new(self.0).get(KeyWord::SLOT) as usize
-    }
-
-    /// Returns the nonzero reuse generation.
-    ///
-    /// # Errors
-    /// Does not return errors.
-    ///
-    /// # Panics
-    /// Does not panic.
-    #[hot_inline]
-    pub const fn generation(self) -> u32 {
-        KeyWord::new(self.0).get(KeyWord::GENERATION)
-    }
-}
+mod key;
+pub use key::OperationKey;
 
 /// Kernel completion lifetime associated with an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +169,11 @@ impl Drop for Reservation<'_> {
 pub(crate) type CompletionUpdate<M, R> = (R, Option<(OperationKind, M)>);
 
 impl<Meta> OperationSlab<Meta> {
+    /// Allows a keyed consumer to avoid overwriting an undelivered completion.
+    pub(crate) fn next_slot(&self) -> usize {
+        self.free_head as usize
+    }
+
     /// Allocates all slots and the intrusive free list before any I/O begins.
     ///
     /// # Errors
@@ -427,7 +346,7 @@ impl<Meta> OperationSlab<Meta> {
                 );
                 Ok(())
             }
-            Err(()) => Err(UringError::InvalidPayload(key.0)),
+            Err(()) => Err(UringError::InvalidPayload(key.payload().0)),
         }
     }
 
@@ -454,7 +373,7 @@ impl<Meta> OperationSlab<Meta> {
                     .patch(uarch::bits::BitPatch::EMPTY.with_field(SlotHeader::PHASE, next as u64));
                 Ok(next == OperationPhase::Completed)
             }
-            Err(()) => Err(UringError::InvalidPayload(key.0)),
+            Err(()) => Err(UringError::InvalidPayload(key.payload().0)),
         }
     }
 
@@ -482,7 +401,7 @@ impl<Meta> OperationSlab<Meta> {
     pub fn complete_and_remove(&mut self, key: OperationKey) -> Result<(OperationKind, Meta)> {
         self.complete_checked(key, 0, 0, |_| Some(()))?
             .and_then(|(_, removed)| removed)
-            .ok_or(UringError::InvalidPayload(key.0))
+            .ok_or(UringError::InvalidPayload(key.payload().0))
     }
 
     #[hot_inline]
@@ -516,7 +435,7 @@ impl<Meta> OperationSlab<Meta> {
             return Ok(None);
         };
         let phase = apply_cqe(header.kind(), header.phase(), flags)
-            .map_err(|()| UringError::InvalidPayload(key.0))?;
+            .map_err(|()| UringError::InvalidPayload(key.payload().0))?;
         self.headers[key.slot()] =
             header.patch(uarch::bits::BitPatch::EMPTY.with_field(SlotHeader::PHASE, phase as u64));
         let removed = if phase == OperationPhase::Completed {
@@ -644,9 +563,9 @@ impl<Meta> OperationSlab<Meta> {
         let header = self
             .headers
             .get(key.slot())
-            .ok_or(UringError::InvalidPayload(key.0))?;
+            .ok_or(UringError::InvalidPayload(key.payload().0))?;
         if !header.occupied() || header.get(SlotHeader::GENERATION) != key.generation() {
-            return Err(UringError::InvalidPayload(key.0));
+            return Err(UringError::InvalidPayload(key.payload().0));
         }
         Ok(header)
     }
@@ -661,7 +580,7 @@ impl<Meta> OperationSlab<Meta> {
     fn take(&mut self, key: OperationKey, completed: bool) -> Result<Meta> {
         let header = self.operation(key)?;
         if completed && header.phase() != OperationPhase::Completed {
-            return Err(UringError::InvalidPayload(key.0));
+            return Err(UringError::InvalidPayload(key.payload().0));
         }
         Ok(self.recycle(key).1)
     }
@@ -694,92 +613,8 @@ impl<Meta> OperationSlab<Meta> {
     }
 }
 
-#[hot_inline]
-fn begin_cancel(phase: OperationPhase) -> core::result::Result<OperationPhase, ()> {
-    let raw = phase as u8;
-    // Cancellation from `InFlight` is the common transition. The other phases
-    // stay on the cold side of this branch so the straight line only stores
-    // `Canceling`.
-    if raw != OperationPhase::InFlight as u8 {
-        cold_path();
-        if raw == OperationPhase::InFlightNotifSeen as u8 {
-            return Ok(OperationPhase::CancelingNotifSeen);
-        }
-        if raw == OperationPhase::Completed as u8 {
-            return Err(());
-        }
-        return Ok(phase);
-    }
-    Ok(OperationPhase::Canceling)
-}
-
-#[hot_inline]
-fn apply_cqe(
-    kind: OperationKind,
-    phase: OperationPhase,
-    flags: u32,
-) -> core::result::Result<OperationPhase, ()> {
-    let raw = phase as u8;
-    if raw == OperationPhase::Completed as u8 {
-        return Err(());
-    }
-    let more = crate::backend::cqueue::more(flags);
-    let notification = crate::backend::cqueue::notif(flags);
-    if kind as u8 != OperationKind::ZeroCopy as u8 {
-        if notification {
-            return Err(());
-        }
-        return Ok(if more {
-            phase
-        } else {
-            OperationPhase::Completed
-        });
-    }
-    if notification {
-        zero_copy_notification(raw, more)
-    } else {
-        zero_copy_main(raw, more)
-    }
-}
-
-/// Zero-copy main CQE. `MORE` on `InFlight` or `Canceling` waits for the notification
-/// and drops a pending cancel; a notification already observed completes the slot.
-#[hot_inline]
-fn zero_copy_main(raw: u8, more: bool) -> core::result::Result<OperationPhase, ()> {
-    if raw == OperationPhase::InFlight as u8 || raw == OperationPhase::Canceling as u8 {
-        return Ok(if more {
-            OperationPhase::AwaitingZeroCopyNotif
-        } else {
-            OperationPhase::Completed
-        });
-    }
-    if raw == OperationPhase::AwaitingZeroCopyNotif as u8 {
-        return Err(());
-    }
-    Ok(OperationPhase::Completed)
-}
-
-/// Zero-copy notification CQE. The steady state is `AwaitingZeroCopyNotif` with `MORE` clear.
-#[hot_inline]
-fn zero_copy_notification(raw: u8, more: bool) -> core::result::Result<OperationPhase, ()> {
-    if raw == OperationPhase::AwaitingZeroCopyNotif as u8 {
-        if more {
-            return Err(());
-        }
-        return Ok(OperationPhase::Completed);
-    }
-    if more
-        || raw == OperationPhase::InFlightNotifSeen as u8
-        || raw == OperationPhase::CancelingNotifSeen as u8
-    {
-        return Err(());
-    }
-    Ok(if raw == OperationPhase::Canceling as u8 {
-        OperationPhase::CancelingNotifSeen
-    } else {
-        OperationPhase::InFlightNotifSeen
-    })
-}
+mod transitions;
+use transitions::{apply_cqe, begin_cancel};
 
 impl<Meta> Drop for OperationSlab<Meta> {
     fn drop(&mut self) {

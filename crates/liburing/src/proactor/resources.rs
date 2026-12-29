@@ -34,6 +34,26 @@ impl Resources {
 }
 
 impl Proactor {
+    /// Borrows the registered descriptor table.
+    /// # Errors
+    /// Returns an error if the table is absent.
+    pub fn fixed_files(&self) -> Result<&FixedFileTable> {
+        self.resources
+            .as_ref()
+            .and_then(|r| r.files.as_ref())
+            .ok_or(UringError::InvalidConfig("fixed files are not configured"))
+    }
+
+    /// Borrows the registered descriptor table for updates.
+    /// # Errors
+    /// Returns an error if the table is absent.
+    pub fn fixed_files_mut(&mut self) -> Result<&mut FixedFileTable> {
+        self.resources
+            .as_mut()
+            .and_then(|r| r.files.as_mut())
+            .ok_or(UringError::InvalidConfig("fixed files are not configured"))
+    }
+
     pub(crate) fn configure_socket_buffers(
         &mut self,
         count: u16,
@@ -91,7 +111,7 @@ impl Proactor {
                 "buffer alignment must be a power of two",
             ));
         }
-        // SAFETY: The boxed ring remains stable and owned until all tracked DMA
+        // SAFETY: The ring descriptor remains valid and owned until all tracked DMA
         // retires; resource tables are dropped before this ring is destroyed.
         let pool = unsafe {
             FixedBufferPool::with_alignment(self.ring_mut(), count, buffer_len, alignment)
@@ -186,8 +206,9 @@ impl Proactor {
     /// # Panics
     /// Does not panic.
     /// # Safety
-    /// Derived handles must not outlive this ring; submit DMA tokens through its
-    /// tracked buffer-preparation API or retain them through final completion.
+    /// Submit DMA tokens through this ring's tracked preparation API or retain
+    /// them through final completion. A checked-out handle keeps storage alive
+    /// after owner drop but can no longer be submitted to that ring.
     pub unsafe fn fixed_buffers(&self) -> Result<&FixedBufferPool> {
         self.resources
             .as_ref()

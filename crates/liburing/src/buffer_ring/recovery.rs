@@ -2,6 +2,8 @@
 
 use std::{cell::Cell, os::fd::RawFd};
 
+use uarch::prelude::hot_inline;
+
 use super::invalid;
 use crate::{
     error::{Result, UringError},
@@ -37,7 +39,9 @@ impl Drop for RearmGuard<'_> {
 impl DepletedRecvs {
     pub(super) fn new(capacity: u16) -> Self {
         Self {
-            records: (0..capacity).map(|_| Cell::new(None)).collect(),
+            records: (0..usize::from(capacity).next_power_of_two())
+                .map(|_| Cell::new(None))
+                .collect(),
             active_len: Cell::new(0),
             head: Cell::new(0),
             rearming: Cell::new(false),
@@ -178,15 +182,10 @@ impl DepletedRecvs {
 
     // A circular dense prefix lets callback insertions reuse completed slots
     // without moving the current record or reordering new work ahead of survivors.
-    #[inline]
+    #[hot_inline]
     fn record(&self, index: usize) -> &Cell<Option<DepletedRecv>> {
         let offset = self.head.get() + index;
-        let position = if offset >= self.records.len() {
-            offset - self.records.len()
-        } else {
-            offset
-        };
-        &self.records[position]
+        &self.records[offset & (self.records.len() - 1)]
     }
 }
 

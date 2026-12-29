@@ -173,8 +173,9 @@ impl DirectFile {
 
     /// Checks alignment in constant time and stages `ReadFixed`.
     ///
-    /// `len` bytes are taken from the start of `buffer`. On rejection the
-    /// buffer returns to the pool instead of staying quarantined.
+    /// Read into the first `len` bytes of `buffer`. Take the initialized prefix
+    /// through [`SubmissionContext::take_completed_buffer`] during dispatch.
+    /// Rejected submissions and unclaimed completions return to the pool.
     ///
     /// # Errors
     /// Returns [`UringError::InvalidConfig`] when the address, length, or

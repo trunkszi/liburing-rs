@@ -18,10 +18,21 @@ mod drive;
 mod setup;
 mod shutdown;
 mod stats;
+mod submission;
 use drive::Drive;
 pub use stats::ProactorStats;
 const INTERNAL_CANCEL: u64 = 2;
 pub(crate) const INTERNAL_TARGET_CANCEL: u64 = 3;
+
+use uarch::prelude::{bitword, hot_inline, patch};
+bitword! {
+    struct Flags(u64) {
+        [0] DISPATCHING,
+        [1] SHUTTING_DOWN,
+        [2] CANCEL_ARMED,
+        [3] SHUTDOWN_CANCEL_ISSUED,
+    }
+}
 
 /// A thread-affine ring and preallocated operation/DMA budgets; no business owner.
 ///
@@ -35,7 +46,7 @@ pub(crate) const INTERNAL_TARGET_CANCEL: u64 = 3;
 /// ```
 pub struct Proactor {
     owner_id: u64,
-    ring: Option<Box<IoUring>>,
+    ring: Option<IoUring>,
     registered_ring_offset: Option<u32>,
     config: ProactorConfig,
     features: KernelFeatures,
@@ -46,21 +57,18 @@ pub struct Proactor {
     operations: Option<OperationSlab<TrackedOperation>>,
     identities: crate::identity_map::IdentityMap,
     resources: Option<Resources>,
-    dispatching: bool,
-    shutting_down: bool,
-    cancel_armed: bool,
-    shutdown_cancel_issued: bool,
+    flags: Flags,
     pending_cancels: usize,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 struct CompletionBatch<'a> {
     queue: cqueue::CompletionQueue<'a>,
-    dispatching: &'a mut bool,
+    flags: &'a mut Flags,
     consumed: usize,
 }
 impl CompletionBatch<'_> {
-    #[inline(always)]
+    #[hot_inline]
     fn prefetch_next(&self, operations: &OperationSlab<TrackedOperation>) {
         if let Some(cqe) = self.queue.peek_ahead(0) {
             // A bounded hint needs no authentication; generation and routing still gate mutation.
@@ -75,165 +83,11 @@ impl Drop for CompletionBatch<'_> {
         if self.consumed != 0 {
             self.queue.sync();
         }
-        *self.dispatching = false;
+        *self.flags = self.flags.patch(patch!(Flags { DISPATCHING: false }));
     }
 }
 
 impl Proactor {
-    /// Allocates a generation identity without hashing a caller payload.
-    /// Completions carry `OperationId::pack(subsystem, key.payload())`.
-    /// Use `cancel_key` for direct generation cancellation.
-    /// # Errors
-    /// Returns closed-ring, reserved-subsystem, invalid-SQE, or capacity errors.
-    /// # Panics
-    /// Propagates preparation panics before publication.
-    pub fn prepare_keyed_sqe_with<F>(
-        &mut self,
-        subsystem: SubsystemId,
-        prepare: F,
-    ) -> Result<OperationKey>
-    where
-        F: FnOnce(*mut RawSqe),
-    {
-        self.ensure_open()?;
-        self.context()?.prepare_keyed_sqe_with(subsystem, prepare)
-    }
-
-    /// Retains a fixed DMA token under a hash-free generation until final CQE.
-    /// # Errors
-    /// Returns closed-ring, reserved-subsystem, invalid-SQE, or capacity errors.
-    /// # Panics
-    /// Propagates preparation panics, returning unsubmitted tokens safely.
-    pub fn prepare_keyed_buffer_sqe_with<F>(
-        &mut self,
-        subsystem: SubsystemId,
-        buffer: InFlightWaitingBuffer,
-        prepare: F,
-    ) -> Result<OperationKey>
-    where
-        F: FnOnce(*mut RawSqe),
-    {
-        let mut pending = PendingBuffer(Some(buffer), None);
-        self.ensure_open()?;
-        let mut context = self.context()?;
-        let buffer = pending
-            .0
-            .take()
-            .ok_or(UringError::InvalidConfig("missing DMA token"))?;
-        context.prepare_keyed_buffer_sqe_with(subsystem, buffer, prepare)
-    }
-
-    /// Retains a descriptor and optional DMA token under a hash-free generation.
-    /// # Errors
-    /// Returns closed-ring, reserved-subsystem, invalid-SQE, or capacity errors.
-    /// # Panics
-    /// Propagates preparation panics before publication.
-    pub fn prepare_keyed_owned_sqe_with<F>(
-        &mut self,
-        subsystem: SubsystemId,
-        socket: Rc<std::os::fd::OwnedFd>,
-        buffer: Option<InFlightWaitingBuffer>,
-        prepare: F,
-    ) -> Result<OperationKey>
-    where
-        F: FnOnce(*mut RawSqe),
-    {
-        let mut pending = PendingBuffer(buffer, Some(socket));
-        self.ensure_open()?;
-        let mut context = self.context()?;
-        let socket = pending
-            .1
-            .take()
-            .ok_or(UringError::InvalidConfig("missing descriptor owner"))?;
-        context.prepare_keyed_owned_sqe_with(subsystem, socket, pending.0.take(), prepare)
-    }
-
-    /// Returns the ring's current generation key for a caller operation identity.
-    /// Save this key for cancellation that may race identity reuse.
-    /// # Errors
-    /// Returns InvalidPayload if the operation is not currently tracked.
-    /// # Panics
-    /// Does not panic.
-    pub fn operation_key(&self, id: OperationId) -> Result<OperationKey> {
-        self.identities
-            .get(&id)
-            .copied()
-            .ok_or(UringError::InvalidPayload(id.raw()))
-    }
-
-    /// Cancels exactly one generation, rejecting stale keys without side effects.
-    /// # Errors
-    /// Returns mode, staging, submission, or closed-ring errors for a current target.
-    /// # Panics
-    /// Does not panic.
-    pub fn cancel_key(&mut self, key: OperationKey) -> Result<bool> {
-        if self
-            .operations
-            .as_ref()
-            .is_none_or(|operations| operations.get(key).is_err())
-        {
-            return Ok(false);
-        }
-        if !self.mode.supports_cancellation() {
-            return Err(UringError::CancellationUnavailable {
-                mode: self.mode.name(),
-            });
-        }
-        self.ensure_open()?;
-        if self
-            .operations
-            .as_ref()
-            .ok_or(UringError::InvalidConfig("operation table is closed"))?
-            .state(key)?
-            != OperationState::InFlight
-        {
-            return Ok(true);
-        }
-        if self.staged.len() == self.config.staged_capacity {
-            self.submit()?;
-        }
-        self.context()?.cancel_key(key)
-    }
-
-    /// Cancels a tracked target without consuming its DMA-operation slot credit.
-    /// Internal control acknowledgments never retire the target or reach business
-    /// dispatch. This remains usable when every application operation is occupied.
-    /// # Errors
-    /// Returns mode, submission, staging-capacity, or closed-ring errors.
-    /// # Panics
-    /// Does not panic.
-    pub fn cancel(&mut self, target: OperationId) -> Result<bool> {
-        let Some(&key) = self.identities.get(&target) else {
-            return Ok(false);
-        };
-        self.cancel_key(key)
-    }
-
-    /// Retains a descriptor and DMA token until the operation's terminal CQE.
-    /// # Errors
-    /// Returns closed-ring, identity, flag, or fixed-capacity errors.
-    /// # Panics
-    /// Propagates preparation panics before publishing an operation.
-    pub fn prepare_owned_sqe_with<F>(
-        &mut self,
-        id: OperationId,
-        socket: std::rc::Rc<std::os::fd::OwnedFd>,
-        buffer: Option<InFlightWaitingBuffer>,
-        prepare: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(*mut RawSqe),
-    {
-        let mut pending = PendingBuffer(buffer, Some(socket));
-        self.ensure_open()?;
-        let mut context = self.context()?;
-        let socket = pending
-            .1
-            .take()
-            .ok_or(UringError::InvalidConfig("missing descriptor owner"))?;
-        context.prepare_owned_sqe_with(id, socket, pending.0.take(), prepare)
-    }
-
     /// Starts a builder over fixed-capacity defaults.
     /// # Errors
     /// Does not return errors.
@@ -256,7 +110,7 @@ impl Proactor {
         let (ring, features) = setup::create(config)?;
         let mut proactor = Self {
             owner_id,
-            ring: Some(Box::new(ring)),
+            ring: Some(ring),
             registered_ring_offset: None,
             config,
             features,
@@ -267,10 +121,7 @@ impl Proactor {
             operations: Some(OperationSlab::new(config.operation_capacity)?),
             identities: crate::identity_map::IdentityMap::new(config.operation_capacity)?,
             resources: Some(Resources::new(config.buffer_groups)),
-            dispatching: false,
-            shutting_down: false,
-            cancel_armed: false,
-            shutdown_cancel_issued: false,
+            flags: Flags::new(0),
             pending_cancels: 0,
             _thread_bound: PhantomData,
         };
@@ -310,19 +161,19 @@ impl Proactor {
         self.owner_id
     }
 
-    /// Returns a stable pure Rust ring pointer for explicit resource registration.
-    /// Raw SQEs pushed directly to this ring bypass OperationSlab and Proactor
+    /// Returns the ring address for immediate registration. Moving the owner invalidates this
+    /// pointer. Raw SQEs pushed directly to this ring bypass OperationSlab and Proactor
     /// lifecycle tracking. Use the tracked preparation methods for submission.
     /// # Errors
     /// Does not return errors.
     /// # Panics
     /// Does not panic.
     pub fn ring_mut(&mut self) -> *mut IoUring {
-        if self.shutting_down {
+        if self.flags.test(Flags::SHUTTING_DOWN) {
             return std::ptr::null_mut();
         }
         self.ring
-            .as_deref_mut()
+            .as_mut()
             .map_or(std::ptr::null_mut(), |ring| ring as *mut IoUring)
     }
     /// Returns negotiated setup and feature bits.
@@ -390,7 +241,7 @@ impl Proactor {
         max_batch: usize,
         dispatcher: &mut D,
     ) -> Result<usize> {
-        if self.dispatching {
+        if self.flags.test(Flags::DISPATCHING) {
             return Err(UringError::ReentrantDispatch);
         }
         self.advance_kernel(false)?;
@@ -433,11 +284,9 @@ impl Proactor {
             operations,
             identities,
             resources,
-            dispatching,
+            flags,
             staged,
             config,
-            shutting_down,
-            cancel_armed,
             pending_cancels,
             mode,
             ..
@@ -451,13 +300,13 @@ impl Proactor {
         let Some(resources) = resources.as_ref() else {
             return Err(UringError::InvalidConfig("resources are closed"));
         };
-        *dispatching = true;
+        *flags = flags.patch(patch!(Flags { DISPATCHING: true }));
         let mut batch = CompletionBatch {
             queue: ring.completion(),
-            dispatching,
+            flags,
             consumed: 0,
         };
-        let capacity = if *shutting_down {
+        let capacity = if batch.flags.test(Flags::SHUTTING_DOWN) {
             0
         } else {
             config.staged_capacity
@@ -475,6 +324,8 @@ impl Proactor {
             resources,
             pending_cancels,
             current_completion: None,
+            completed_buffer: None,
+            current_key: None,
             admission,
             cancellable,
             mode_name,
@@ -492,7 +343,9 @@ impl Proactor {
             let id = OperationId::from_raw(cqe.user_data());
             if id.subsystem_id() == crate::SubsystemId::INTERNAL {
                 if id.raw() == INTERNAL_CANCEL {
-                    *cancel_armed = false;
+                    *batch.flags = batch.flags.patch(patch!(Flags {
+                        CANCEL_ARMED: false
+                    }));
                 } else if id.raw() == INTERNAL_TARGET_CANCEL {
                     *context.pending_cancels = context.pending_cancels.saturating_sub(1);
                 }
@@ -501,20 +354,25 @@ impl Proactor {
             let Ok(key) = OperationKey::from_payload(id.payload()) else {
                 continue;
             };
-            let Some(((original, selected_buffer_group), removed)) = context
+            let Some(((original, selected_buffer_group, keyed), mut removed)) = context
                 .operations
                 .complete_checked(key, cqe.result(), cqe.flags(), |tracked| {
-                    (tracked.original.subsystem_id() == id.subsystem_id())
-                        .then_some((tracked.original, tracked.selected_buffer_group))
+                    (tracked.original.subsystem_id() == id.subsystem_id()).then_some((
+                        tracked.original,
+                        tracked.selected_buffer_group,
+                        tracked.keyed,
+                    ))
                 })?
             else {
                 continue;
             };
-            let release_res = if let Some((_, metadata)) = removed {
+            let release_res = if let Some((_, metadata)) = removed.as_mut() {
                 if !metadata.keyed {
                     context.identities.remove(&original);
                 }
-                metadata.release()
+                metadata
+                    .complete_buffer()
+                    .map(|buffer| context.completed_buffer = buffer)
             } else {
                 Ok(())
             };
@@ -525,7 +383,12 @@ impl Proactor {
             };
             context.selected_buffer_group = selected_buffer_group;
             context.current_completion = Some(completion);
+            context.current_key = keyed.then_some(key);
             let dispatch_res = dispatcher.dispatch(completion, &mut context);
+            drop(context.completed_buffer.take());
+            if let Some((_, metadata)) = removed {
+                drop(metadata.socket);
+            }
             context.current_completion = None;
             dispatch_res?;
             release_res?;
@@ -551,7 +414,7 @@ impl Proactor {
     /// # Panics
     /// Does not panic.
     pub fn remaining_capacity(&self) -> usize {
-        if self.shutting_down || self.ring.is_none() {
+        if self.flags.test(Flags::SHUTTING_DOWN) || self.ring.is_none() {
             return 0;
         }
         self.config
@@ -578,7 +441,7 @@ impl Proactor {
         self.staged.is_empty()
             && self.operation_count() == 0
             && self.pending_cancels == 0
-            && !self.cancel_armed
+            && !self.flags.test(Flags::CANCEL_ARMED)
     }
     /// Looks up the generation state behind a caller identity.
     /// # Errors
@@ -586,14 +449,16 @@ impl Proactor {
     /// # Panics
     /// Does not panic.
     pub fn operation_state(&self, id: OperationId) -> Result<OperationState> {
-        let key = *self
-            .identities
-            .get(&id)
-            .ok_or(UringError::InvalidPayload(id.raw()))?;
-        self.operations
+        let ops = self
+            .operations
             .as_ref()
-            .ok_or(UringError::InvalidPayload(id.raw()))?
-            .state(key)
+            .ok_or(UringError::InvalidPayload(id.raw()))?;
+        let key = crate::operation::resolve(id, &self.identities, ops)
+            .ok_or(UringError::InvalidPayload(id.raw()))?;
+        ops.state(key)
+    }
+    pub(crate) fn operation_capacity(&self) -> usize {
+        self.config.operation_capacity
     }
     pub(crate) fn with_submission_context<T>(
         &mut self,
@@ -620,13 +485,15 @@ impl Proactor {
                 .ok_or(UringError::InvalidConfig("resources are closed"))?,
             pending_cancels: &mut self.pending_cancels,
             current_completion: None,
+            completed_buffer: None,
+            current_key: None,
             admission: OpcodeSet::for_mode(self.mode),
             cancellable: self.mode.supports_cancellation(),
             mode_name: self.mode.name(),
         })
     }
     fn ensure_open(&self) -> Result<()> {
-        if self.shutting_down || self.ring.is_none() {
+        if self.flags.test(Flags::SHUTTING_DOWN) || self.ring.is_none() {
             Err(UringError::InvalidConfig("ring is shutting down"))
         } else {
             Ok(())

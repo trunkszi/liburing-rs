@@ -55,8 +55,8 @@ impl FixedFileTable {
     /// process allocator's policy.
     ///
     /// # Safety
-    /// `ring` must be initialized and remain alive at a stable address until
-    /// this table is unregistered or dropped. All access to the ring and its
+    /// `ring` must be valid for this call and its descriptor must remain live
+    /// until this table is unregistered or dropped. All access to the ring and its
     /// file registration must remain on this thread and must be serialized with
     /// this table; no other owner may register, update, or unregister its files.
     pub unsafe fn new(ring: *mut crate::backend::IoUring, capacity: u32) -> Result<Self> {
@@ -576,9 +576,7 @@ impl FixedFileTable {
 
 impl Drop for FixedFileTable {
     fn drop(&mut self) {
-        if let Err(error) = self.unregister() {
-            eprintln!("failed to unregister fixed files: {error}");
-        }
+        let _result = self.unregister();
     }
 }
 

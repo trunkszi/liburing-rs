@@ -24,13 +24,9 @@ impl BufferBytes {
         let bytes = usize::from(entries)
             .checked_mul(buffer_len)
             .ok_or(UringError::BufferRingSetup(libc::EINVAL))?;
-        let alignment = if bytes >= 4096 { 4096 } else { 8 };
-        let size = bytes
-            .checked_add(alignment - 1)
-            .map(|size| size & !(alignment - 1))
-            .ok_or(UringError::BufferRingSetup(libc::EINVAL))?;
-        let layout = Layout::from_size_align(size, alignment)
-            .map_err(|_| UringError::BufferRingSetup(libc::EINVAL))?;
+        let layout = Layout::from_size_align(bytes, crate::backend::mapping::page_size()?)
+            .map_err(|_| UringError::BufferRingSetup(libc::EINVAL))?
+            .pad_to_align();
         // SAFETY: The nonzero checked layout bounds all initialized payload bytes and any page
         // padding.
         let pointer = NonNull::new(unsafe { alloc_zeroed(layout) })
@@ -57,12 +53,12 @@ pub(super) struct BufferRingStorage {
 
 impl BufferRingStorage {
     pub(super) fn new(entries: u16) -> Result<Self> {
-        // SAFETY: sysconf has no pointer arguments and only queries page size.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = usize::try_from(page).map_err(|_| UringError::BufferRingSetup(libc::EINVAL))?;
-        let layout =
-            Layout::from_size_align(usize::from(entries) * size_of::<BufferRingEntry>(), page)
-                .map_err(|_| UringError::BufferRingSetup(libc::EINVAL))?;
+        let layout = Layout::from_size_align(
+            usize::from(entries) * size_of::<BufferRingEntry>(),
+            crate::backend::mapping::page_size()?,
+        )
+        .map_err(|_| UringError::BufferRingSetup(libc::EINVAL))?
+        .pad_to_align();
         // SAFETY: Layout has nonzero validated dimensions and page alignment.
         // Zero is a valid initial representation of every descriptor field.
         let pointer = unsafe { alloc_zeroed(layout) };
@@ -140,9 +136,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_segment_keeps_cursor() -> Result<()> {
+        let progress = super::super::Progress {
+            cursor: 4.into(),
+            leases: 1.into(),
+        };
+        progress.claim(4, 0, true)?;
+        assert_eq!(progress.cursor.get(), 4);
+        assert_eq!(progress.leases.get(), 2);
+        progress.claim(4, 4, false)?;
+        assert_eq!(progress.cursor.get(), super::super::DONE);
+        Ok(())
+    }
+
+    #[test]
     fn descriptor_tail_survives_wraparound() -> Result<()> {
         let storage = BufferRingStorage::new(2)?;
         assert_eq!(size_of::<BufferRingEntry>(), 16);
+        assert!(storage.layout.align() >= crate::backend::mapping::page_size()?);
+        assert!(storage.layout.size().is_multiple_of(storage.layout.align()));
         assert_eq!(storage.address() as usize % storage.layout.align(), 0);
         storage.advance(u16::MAX);
         let mut bytes = [0_u8; 8];

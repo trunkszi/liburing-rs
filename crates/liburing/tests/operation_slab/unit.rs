@@ -69,7 +69,7 @@ fn retired_generations_reduce_submission_credit() -> Result<()> {
         OperationKind::Single,
     )?;
     assert!(operations.complete(key, 0, 0)?);
-    operations.remove(key)?.release()?;
+    drop(operations.remove(key)?.complete_buffer()?);
     let mut staged = std::collections::VecDeque::with_capacity(2);
     let mut identities = IdentityMap::new(2)?;
     let resources = Resources::new(1);
@@ -87,6 +87,8 @@ fn retired_generations_reduce_submission_credit() -> Result<()> {
         resources: &resources,
         pending_cancels: &mut pending_cancels,
         current_completion: None,
+        current_key: None,
+        completed_buffer: None,
     };
     assert_eq!(context.remaining_capacity(), 1);
     let key = context.prepare_keyed_sqe_with(SubsystemId(1), |sqe| {
@@ -102,7 +104,7 @@ fn retired_generations_reduce_submission_credit() -> Result<()> {
     );
     context.staged.clear();
     // SAFETY: The only staged entry was removed above without ever being published.
-    unsafe { context.operations.discard_unsubmitted(key) }?.release()?;
+    drop(unsafe { context.operations.discard_unsubmitted(key) }?.complete_buffer()?);
     assert_eq!(context.remaining_capacity(), 1);
     Ok(())
 }
