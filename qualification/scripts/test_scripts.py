@@ -279,6 +279,16 @@ def test_children_never_inherit_the_interposer(monkeypatch, context):
             ledger.child_env(unusable)
 
 
+def test_git_never_inherits_the_interposer(monkeypatch, tmp_path):
+    git = tmp_path / "git"
+    git.write_text('#!/bin/sh\necho "${LD_PRELOAD-unset} ${QUAL_INJECT_OP-unset}"\n')
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("LD_PRELOAD", "/nonexistent/library.so")
+    monkeypatch.setenv("QUAL_INJECT_OP", "mmap")
+    assert ledger._git("rev-parse", "HEAD") == "unset unset"
+
+
 def test_command_log_keeps_the_evidence(context):
     script = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
     result = context.run([sys.executable, "-c", script], "suite/step", 30)
@@ -313,6 +323,36 @@ def test_probe_outcomes_become_full_rows(context, tmp_path):
     path.write_text(json.dumps({**outcome, "git_sha": SHA}) + "\n")
     with pytest.raises(ledger.ContractError, match="outcomes.jsonl:1"):
         context.rows_from_outcomes(path, result)
+
+
+@pytest.mark.parametrize("ending, timeout_s, reason", [
+    ("sys.exit(3)", 30, "exited with 3"),
+    ("os.kill(os.getpid(), signal.SIGKILL)", 30, "exited with -9"),
+    ("time.sleep(60)", 1, "timed out")])
+def test_failed_probe_cannot_claim_success(context, tmp_path, ending, timeout_s, reason):
+    path = tmp_path / "outcomes.jsonl"
+    claims = {row["case_id"]: row["status"] for row in passing_rows(context, "soak")}
+    claims["soak_c2c_hitm"] = "UNAVAILABLE"
+    path.write_text("".join(json.dumps({
+        "engine": ledger.ENGINE, "case_id": case_id, "status": status, "elapsed_ms": 1,
+        "metrics": {"reason": "no perf"}}) + "\n" for case_id, status in claims.items()))
+    result = context.run([sys.executable, "-c", f"import os, signal, sys, time; {ending}"],
+                         "probe", timeout_s)
+    rows = context.rows_from_outcomes(path, result)
+    assert [row["status"] for row in rows] == ["FAIL"] * 3
+    assert verdict(context, rows, "soak") == [
+        f"{case_id} [liburing-rs]: FAIL: the probe {reason} after it reported {status}"
+        for case_id, status in claims.items()]
+
+
+def test_failed_probe_keeps_its_own_failure(context, tmp_path):
+    path = tmp_path / "outcomes.jsonl"
+    path.write_text(json.dumps({"engine": ledger.ENGINE, "case_id": "soak_mixed_stream",
+                                "status": "FAIL", "elapsed_ms": 1,
+                                "metrics": {"reason": "leaked a descriptor"}}) + "\n")
+    result = context.run([sys.executable, "-c", "raise SystemExit(1)"], "probe", 30)
+    (row,) = context.rows_from_outcomes(path, result)
+    assert row["metrics"]["reason"] == "leaked a descriptor"
 
 
 # --- whole runs -------------------------------------------------------------------------------
@@ -350,6 +390,20 @@ def test_interrupted_run_leaves_no_old_verdict(tmp_path):
 
     with pytest.raises(KeyboardInterrupt):
         ledger.execute({"soak": interrupted}, "quick", tmp_path, strict_tools=False)
+    assert not any((tmp_path / name).exists() for name in ledger.RESULT_FILES)
+
+
+def test_changed_specs_leave_no_old_verdict(tmp_path, monkeypatch, private_lock):
+    for name in ledger.RESULT_FILES:
+        (tmp_path / name).write_text("old")
+
+    def changed():
+        assert is_locked(private_lock)
+        raise ledger.ContractError("shared files differ")
+
+    monkeypatch.setattr(ledger, "verify_specs", changed)
+    with pytest.raises(ledger.ContractError, match="shared files differ"):
+        ledger.execute({}, "quick", tmp_path, strict_tools=False)
     assert not any((tmp_path / name).exists() for name in ledger.RESULT_FILES)
 
 
@@ -467,9 +521,13 @@ def test_incomparable_runs_are_refused(context, tmp_path, monkeypatch):
 
 INLINE_PROBE = """
 #include <stdio.h>
-int main(void)
+#include <unistd.h>
+int main(int argc, char **argv)
 {
     static unsigned params[30];
+    (void)argv;
+    if (argc > 1)
+        _exit(3);
     long result = 425;
     __asm__ volatile("syscall" : "+a"(result) : "D"(4L), "S"(params) : "rcx", "r11", "memory");
     printf("%ld\\n", result < 0 ? result : 0L);
@@ -478,8 +536,11 @@ int main(void)
 """
 
 
-@pytest.mark.skipif(shutil.which("cc") is None, reason="needs a C compiler")
-def test_interposer_reaches_inline_syscalls(context, tmp_path):
+@pytest.fixture(scope="module")
+def interposer():
+    """The library and a program that calls io_uring_setup, or exits at once given an argument."""
+    if shutil.which("cc") is None:
+        pytest.skip("needs a C compiler")
     build = ledger.ROOT / "target/tmp/test_scripts"
     build.mkdir(parents=True, exist_ok=True)
     (build / "probe.c").write_text(INLINE_PROBE)
@@ -487,7 +548,12 @@ def test_interposer_reaches_inline_syscalls(context, tmp_path):
     for command in (["-shared", "-fPIC", ledger.ROOT / "stress/csrc/interposer.c", "-o", library],
                     [build / "probe.c", "-o", probe]):
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", *command], check=True,
-                       env={**os.environ, "TMPDIR": str(build)})
+                       env=ledger.child_env({"TMPDIR": str(build)}))
+    return library, probe
+
+
+def test_interposer_reaches_inline_syscalls(context, tmp_path, interposer):
+    library, probe = interposer
     hits, counts = tmp_path / "hits", tmp_path / "counts"
     inject = {"QUAL_INJECT_OP": "io_uring_setup", "QUAL_INJECT_AT": "1",
               "QUAL_INJECT_ERRNO": "12", "QUAL_INJECT_HIT_FILE": str(hits)}
@@ -501,3 +567,20 @@ def test_interposer_reaches_inline_syscalls(context, tmp_path):
     assert json.loads(counts.read_text())["io_uring_setup"] == 1
     refused = context.run([probe], "refused", 30, {**inject, "QUAL_INJECT_OP": "read"}, library)
     assert refused.returncode == 125 and "QUAL_INJECT_OP" in refused.stderr
+
+
+def test_interposer_discards_earlier_results(context, tmp_path, interposer):
+    library, probe = interposer
+    hits, counts = tmp_path / "hits", tmp_path / "counts"
+    inject = {"QUAL_INJECT_OP": "io_uring_setup", "QUAL_INJECT_ERRNO": "12",
+              "QUAL_INJECT_HIT_FILE": str(hits), "QUAL_SYSCALL_COUNT_FILE": str(counts)}
+    for arguments, change, returncode in ((["exit"], {}, 3), ([], {"QUAL_INJECT_OP": "read"}, 125)):
+        hits.write_text("hits=1\n")
+        counts.write_text('{"io_uring_setup": 1}\n')
+        result = context.run([probe, *arguments], "stale", 30, {**inject, **change}, library)
+        assert (result.returncode, hits.read_text(), counts.read_text()) == (
+            returncode, "hits=0\n", "")
+    for name in ("QUAL_INJECT_HIT_FILE", "QUAL_SYSCALL_COUNT_FILE"):
+        result = context.run([probe, "exit"], "refused", 30, {**inject, name: str(tmp_path)},
+                             library)
+        assert result.returncode == 125 and name in result.stderr
