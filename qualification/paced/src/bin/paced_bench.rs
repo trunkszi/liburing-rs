@@ -17,7 +17,7 @@ use qual_harness::{
     outcome::{self, Outcome, OutcomeWriter, Status},
 };
 use qual_paced::{
-    blocks::BlockFile,
+    blocks::{self, BlockFile},
     c_liburing, epoll,
     handoff::{self, Requester, Signal, Words},
     pace::{Blocking, Engine, Instruments, Load, Measurement, measure},
@@ -278,16 +278,26 @@ impl Options {
         }
     }
 
-    /// Explains an error that means the kernel or the device lacks the feature under test.
-    fn unsupported(&self, error: &io::Error) -> Option<String> {
-        let lacking = match self.workload {
-            Workload::DirectFixedIo => matches!(error.raw_os_error(), Some(libc::EINVAL)),
-            Workload::DirectIopoll => {
-                matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
-            }
-            _ => false,
-        };
-        lacking.then(|| format!("{} failed: {error}", self.mechanism()))
+    /// Why this host cannot run the workload with any engine.
+    fn hindrance(&self) -> io::Result<Option<(Status, &'static str)>> {
+        Ok(match self.workload {
+            Workload::FutexCrossNuma if numa_node(self.cpu_a)? == numa_node(self.cpu_b)? => Some((
+                Status::SkippedSingleNuma,
+                "both CPUs belong to one NUMA node",
+            )),
+            Workload::DirectFixedIo if !blocks::direct_io_supported(&self.io_dir)? => Some((
+                Status::UnsupportedKernelFeature,
+                "the file system refuses direct I/O",
+            )),
+            _ => None,
+        })
+    }
+
+    /// Explains an error that means the device cannot be polled. Only the attempt itself tells.
+    fn unpolled(&self, error: &io::Error) -> Option<String> {
+        let refused = matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP));
+        (self.workload == Workload::DirectIopoll && refused)
+            .then(|| format!("{} failed: {error}", self.mechanism()))
     }
 }
 
@@ -299,11 +309,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     metrics.insert("cpus".into(), json!([options.cpu_a, options.cpu_b]));
     pin_current_thread(options.cpu_a)?;
 
-    let one_node = options.workload == Workload::FutexCrossNuma
-        && numa_node(options.cpu_a)? == numa_node(options.cpu_b)?;
-    let status = if one_node {
-        metrics.insert("reason".into(), json!("both CPUs belong to one NUMA node"));
-        Status::SkippedSingleNuma
+    if matches!(options.engine, EngineName::LiburingC) {
+        metrics.insert(
+            "unmatched_configuration".into(),
+            json!(c_liburing::UNMATCHED_CONFIGURATION),
+        );
+    }
+    let status = if let Some((status, reason)) = options.hindrance()? {
+        metrics.insert("reason".into(), json!(reason));
+        status
     } else {
         match options.run(&mut metrics) {
             Ok(measurement) => {
@@ -313,7 +327,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Status::Pass
             }
             Err(error) => {
-                let reason = options.unsupported(&error).ok_or(error)?;
+                let reason = options.unpolled(&error).ok_or(error)?;
                 metrics.insert("reason".into(), json!(reason));
                 Status::UnsupportedKernelFeature
             }

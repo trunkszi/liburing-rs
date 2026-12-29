@@ -9,11 +9,12 @@ use std::{
 use qual_harness::resources::{GrowthAllowance, ResourceSnapshot};
 use serde::Serialize;
 
-/// What the allocator may keep between cycles. Kernel resources have no allowance.
-const ALLOCATOR_CACHE: GrowthAllowance = GrowthAllowance {
-    mappings: 16,
-    mapped_kib: 64 * 1024,
-    resident_kib: 8 * 1024,
+/// Mappings must not grow at all. The resident set may, because pages that were mapped before
+/// the starting point can be touched for the first time after it.
+const FIRST_TOUCH: GrowthAllowance = GrowthAllowance {
+    mappings: 0,
+    mapped_kib: 0,
+    resident_kib: 1024,
 };
 /// The kernel frees a closed ring and its pinned pages from a work queue.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -44,7 +45,7 @@ impl LeakGate {
     pub fn leaks(&self) -> io::Result<Vec<String>> {
         let deadline = Instant::now() + SETTLE;
         loop {
-            let leaks = ResourceSnapshot::capture()?.leaks_since(&self.before, &ALLOCATOR_CACHE);
+            let leaks = ResourceSnapshot::capture()?.leaks_since(&self.before, &FIRST_TOUCH);
             if leaks.is_empty() || Instant::now() >= deadline {
                 return Ok(leaks);
             }
@@ -92,44 +93,46 @@ impl MemoryUse {
 pub enum Leak {
     RingDescriptor,
     RingMapping,
+    AnonymousMapping,
+}
+
+fn open_ring() -> io::Result<OwnedFd> {
+    // `struct io_uring_params` is 120 bytes; all zero asks for a plain ring.
+    let mut params = [0_u32; 30];
+    // SAFETY: The parameters are writable for the size the kernel copies.
+    let result = unsafe { libc::syscall(libc::SYS_io_uring_setup, 4, params.as_mut_ptr()) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The kernel has just created this descriptor for the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(result as i32) })
+}
+
+/// Maps one page and forgets it.
+fn leak_page(flags: libc::c_int, descriptor: libc::c_int) -> io::Result<()> {
+    // SAFETY: A new mapping at an address of the kernel's choice replaces nothing.
+    let page = unsafe { libc::mmap(ptr::null_mut(), 4096, libc::PROT_READ, flags, descriptor, 0) };
+    if page == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Leak {
-    /// Creates a small ring and keeps its descriptor or a mapping of it forever.
+    /// Keeps one resource of this kind until the process ends.
     ///
     /// # Errors
     ///
     /// Returns the system error.
     pub fn commit(self) -> io::Result<()> {
-        // `struct io_uring_params` is 120 bytes; all zero asks for a plain ring.
-        let mut params = [0_u32; 30];
-        // SAFETY: The parameters are writable for the size the kernel copies.
-        let result = unsafe { libc::syscall(libc::SYS_io_uring_setup, 4, params.as_mut_ptr()) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: The kernel has just created this descriptor for the caller.
-        let ring = unsafe { OwnedFd::from_raw_fd(result as i32) };
         match self {
-            Self::RingDescriptor => std::mem::forget(ring),
-            Self::RingMapping => {
-                // SAFETY: A new shared mapping of the ring's first page replaces nothing.
-                let page = unsafe {
-                    libc::mmap(
-                        ptr::null_mut(),
-                        4096,
-                        libc::PROT_READ,
-                        libc::MAP_SHARED,
-                        ring.as_raw_fd(),
-                        0,
-                    )
-                };
-                if page == libc::MAP_FAILED {
-                    return Err(io::Error::last_os_error());
-                }
+            Self::RingDescriptor => {
+                std::mem::forget(open_ring()?);
+                Ok(())
             }
+            Self::RingMapping => leak_page(libc::MAP_SHARED, open_ring()?.as_raw_fd()),
+            Self::AnonymousMapping => leak_page(libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1),
         }
-        Ok(())
     }
 
     /// Whether `report` from [`LeakGate::leaks`] names this defect.
@@ -139,6 +142,8 @@ impl Leak {
                 report.starts_with("descriptor ") && report.ends_with("[io_uring]")
             }
             Self::RingMapping => report.starts_with("ring mappings:"),
+            // The kernel merges neighbouring mappings, so only their size grows every time.
+            Self::AnonymousMapping => report.starts_with("mapped KiB:"),
         }
     }
 }

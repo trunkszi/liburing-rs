@@ -24,6 +24,10 @@ const RING_ENTRIES: c_uint = 2 * DEPTH as c_uint;
 /// `REAP_BATCH` of the driver.
 const REAP_BATCH: usize = 64;
 
+/// How the ring of the C driver still differs from the one of the Rust runtime.
+pub const UNMATCHED_CONFIGURATION: &str =
+    "no IORING_SETUP_NO_SQARRAY, because liburing 2.5 always writes the submission index array";
+
 /// How the kernel learns of submissions and finds completions.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]

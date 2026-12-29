@@ -1,7 +1,8 @@
 //! A preallocated file whose every block names itself.
 use std::{
-    fs::File,
+    fs::{self, File, OpenOptions},
     io::{self, Write},
+    os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process,
 };
@@ -22,6 +23,33 @@ pub struct BlockFile {
 /// File offset that operation `op` reads. Consecutive operations read distant blocks.
 pub const fn offset(op: u64) -> u64 {
     op.wrapping_mul(STRIDE) % BLOCKS * BLOCK as u64
+}
+
+/// Memory for one direct read.
+#[repr(C, align(4096))]
+pub(crate) struct AlignedBlock(pub(crate) [u8; BLOCK]);
+
+/// Finds out with one plain aligned read whether the file system of `directory` allows direct I/O.
+///
+/// It uses none of the measured engines, so that their own invalid requests stay failures.
+///
+/// # Errors
+///
+/// Returns any error other than the refusal of direct I/O.
+pub fn direct_io_supported(directory: &Path) -> io::Result<bool> {
+    let path = directory.join(format!("paced-direct-{}.bin", process::id()));
+    fs::write(&path, [0; BLOCK])?;
+    let read = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&path)
+        .and_then(|file| file.read_exact_at(&mut AlignedBlock([0; BLOCK]).0, 0));
+    fs::remove_file(&path)?;
+    match read {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Checks that `bytes` is the complete block that operation `op` had to read.
